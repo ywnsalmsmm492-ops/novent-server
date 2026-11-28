@@ -1,7 +1,9 @@
 // ============================================================
-// NOVENT Server V19 FINAL — Secure & Stable Edition
-// ✅ Uses official @whiskeysockets/baileys (SAFE)
-// ✅ baileys-antiban (v3 Flat Config) for LID/PN Bad MAC mitigation
+// NOVENT Server V20 FINAL — Fixed Revoke/Edit Detection
+// ✅ Handles wrapped protocolMessage (ephemeral/viewOnce/deviceSent)
+// ✅ Registers listeners on rawSock.ev (bypasses any wrap issues)
+// ✅ Improved getMessage for better decryption
+// ✅ Comprehensive error handling
 // ⚠️ users collection is NEVER touched
 // ============================================================
 const express = require('express');
@@ -23,8 +25,12 @@ const {
   BufferJSON,
   proto,
 } = require('@whiskeysockets/baileys');
-const { wrapSocket } = require('baileys-antiban'); // ✅ LID/PN mitigation
 const { Boom } = require('@hapi/boom');
+
+let wrapSocket = null;
+try { ({ wrapSocket } = require('baileys-antiban')); } catch (e) {
+  console.warn('⚠️ baileys-antiban not installed, continuing without it');
+}
 
 const app = express();
 app.use(cors());
@@ -55,7 +61,7 @@ const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_novent_key_2050';
 if (!fs.existsSync(MEDIA_DIR)) fs.mkdirSync(MEDIA_DIR, { recursive: true });
 
 // ============================================================
-// 1. Database & Models (users collection is PROTECTED)
+// 1. Database & Models
 // ============================================================
 mongoose.connect(MONGO_URI)
   .then(() => console.log('✅ MongoDB Connected!'))
@@ -137,6 +143,7 @@ class UserSession {
   constructor(userId) {
     this.userId = userId;
     this.sock = null;
+    this.rawSock = null;
     this.qr = null;
     this.status = 'disconnected';
     this.linkedPhone = null;
@@ -155,7 +162,7 @@ class UserSession {
   markProcessed(key) {
     if (this.processedEvents.has(key)) return false;
     this.processedEvents.add(key);
-    if (this.processedEvents.size > 10000) this.processedEvents.clear();
+    if (this.processedEvents.size > 20000) this.processedEvents.clear();
     return true;
   }
 }
@@ -172,14 +179,32 @@ function getUserSession(userId) {
 // ============================================================
 function storeKey(remoteJid, id) { return `${remoteJid}:${id}`; }
 
+// 🔑 KEY FIX: unwrap all common message wrappers before checking protocolMessage
+function unwrapMessage(message) {
+  if (!message) return message;
+  let m = message;
+  let safety = 0;
+  while (safety++ < 10) {
+    if (m.ephemeralMessage?.message) { m = m.ephemeralMessage.message; continue; }
+    if (m.viewOnceMessage?.message) { m = m.viewOnceMessage.message; continue; }
+    if (m.viewOnceMessageV2?.message) { m = m.viewOnceMessageV2.message; continue; }
+    if (m.viewOnceMessageV2Extension?.message) { m = m.viewOnceMessageV2Extension.message; continue; }
+    if (m.deviceSentMessage?.message) { m = m.deviceSentMessage.message; continue; }
+    if (m.documentWithCaptionMessage?.message) { m = m.documentWithCaptionMessage.message; continue; }
+    if (m.editedMessage?.message) { m = m.editedMessage.message; continue; }
+    break;
+  }
+  return m;
+}
+
 function extractText(message) {
   if (!message) return null;
-  return message.conversation
-    || message.extendedTextMessage?.text
-    || message.imageMessage?.caption
-    || message.videoMessage?.caption
-    || message.documentMessage?.caption
-    || message.viewOnceMessage?.message?.imageMessage?.caption
+  const m = unwrapMessage(message);
+  return m.conversation
+    || m.extendedTextMessage?.text
+    || m.imageMessage?.caption
+    || m.videoMessage?.caption
+    || m.documentMessage?.caption
     || null;
 }
 
@@ -195,24 +220,11 @@ function getSenderInfo(msg) {
 function formatDate(date) { return date.toISOString().split('T')[0]; }
 function formatTime(date) { return date.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', hour12: true }); }
 
-function extractEditText(upd) {
-  if (upd.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
-    return extractText(upd.message.protocolMessage.editedMessage);
-  }
-  if (upd.message?.editedMessage) {
-    return extractText(upd.message.editedMessage.message) || extractText(upd.message.editedMessage);
-  }
-  if (upd.message?.secretEncryptedMessage?.secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT) {
-    return extractText(upd.message.secretEncryptedMessage.editedMessage);
-  }
-  return null;
-}
-
 function pickSenderJid(session, stored, key, hint) {
   const isGroup = (key?.remoteJid || '').endsWith('@g.us');
   let jid = null;
   if (stored?.senderJid) jid = stored.senderJid;
-  else if (key?.fromMe && session.sock?.user?.id) jid = session.sock.user.id;
+  else if (key?.fromMe && session.rawSock?.user?.id) jid = session.rawSock.user.id;
   else if (hint && typeof hint === 'string' && hint.includes('@')) jid = hint;
   else jid = isGroup ? key?.participant : key?.remoteJid;
   if (!jid) return null;
@@ -223,17 +235,21 @@ function pickSenderJid(session, stored, key, hint) {
 }
 
 async function safeCloseSock(session) {
-  if (!session.sock) return;
+  if (!session.rawSock && !session.sock) return;
   try {
-    session.sock.ev.removeAllListeners('connection.update');
-    session.sock.ev.removeAllListeners('creds.update');
-    session.sock.ev.removeAllListeners('messages.upsert');
-    session.sock.ev.removeAllListeners('messages.update');
-    session.sock.end(undefined);
+    if (session.rawSock?.ev) {
+      session.rawSock.ev.removeAllListeners('connection.update');
+      session.rawSock.ev.removeAllListeners('creds.update');
+      session.rawSock.ev.removeAllListeners('messages.upsert');
+      session.rawSock.ev.removeAllListeners('messages.update');
+    }
+    if (session.rawSock) session.rawSock.end(undefined);
+    else if (session.sock) session.sock.end(undefined);
   } catch (e) {
-    try { session.sock.ws?.close(); } catch {}
+    try { (session.rawSock || session.sock)?.ws?.close(); } catch {}
   }
   session.sock = null;
+  session.rawSock = null;
 }
 
 // ============================================================
@@ -247,7 +263,7 @@ async function handleEdit(session, { remoteJid, originalId, key, newText, stored
   const oldText = stored?.text || '(الرسالة الأصلية غير متوفرة)';
   const now = new Date();
 
-  console.log(`\n[${session.userId}] 🚀 Edit event. Sender: ${senderName} (${senderPhone})`);
+  console.log(`\n[${session.userId}] 🚀 EDIT event. From: ${senderName} (${senderPhone})`);
 
   session.addAlert({
     id: `${originalId}_edit_${Date.now()}`, type: 'EDITED', sender: `${senderName} • ${senderPhone}`,
@@ -267,10 +283,12 @@ async function handleEdit(session, { remoteJid, originalId, key, newText, stored
       await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
       console.log(`[${session.userId}] ✅ Edit reply sent.`);
     } catch (e) {
-      try { await sock.sendMessage(remoteJid, { text: replyText }); } catch (e2) {
-        console.error(`[${session.userId}] ❌ Edit reply failed:`, e2.message);
-      }
+      console.error(`[${session.userId}] ❌ Edit reply error:`, e.message);
+      try { await sock.sendMessage(remoteJid, { text: replyText }); }
+      catch (e2) { console.error(`[${session.userId}] ❌ Edit retry failed:`, e2.message); }
     }
+  } else {
+    console.warn(`[${session.userId}] ⚠️ Cannot reply to edit: status=${session.status}, hasSock=${!!sock}`);
   }
   if (stored) { stored.text = newText; session.messageStore.set(storeKey(remoteJid, originalId), stored); }
 }
@@ -283,13 +301,13 @@ async function handleRevoke(session, { remoteJid, originalId, key, stored, hint 
   const now = new Date();
 
   const originalText = stored?.text || null;
-  console.log(`\n[${session.userId}] 🚀 Revoke event. Sender: ${senderName} | Text: ${originalText || '(not stored)'}`);
+  console.log(`\n[${session.userId}] 🚀 REVOKE event. From: ${senderName} (${senderPhone}) | Text: ${originalText || '(not stored)'} | Chat: ${remoteJid}`);
 
   let mediaLabel = originalText || '(النص الأصلي غير متوفر)';
-  if (stored?.mediaType === 'image') mediaLabel = '📷 صورة (مرفقة بالأسفل)';
-  else if (stored?.mediaType === 'video') mediaLabel = '🎥 فيديو (مرفق بالأسفل)';
-  else if (stored?.mediaType === 'audio') mediaLabel = '🎙️ رسالة صوتية (مرفقة بالأسفل)';
-  else if (stored?.mediaType === 'document') mediaLabel = '📁 ملف (مرفق بالأسفل)';
+  if (stored?.mediaType === 'image') mediaLabel = '📷 صورة';
+  else if (stored?.mediaType === 'video') mediaLabel = '🎥 فيديو';
+  else if (stored?.mediaType === 'audio') mediaLabel = '🎙️ رسالة صوتية';
+  else if (stored?.mediaType === 'document') mediaLabel = '📁 ملف';
   else if (stored?.mediaType === 'sticker') mediaLabel = '🖼️ ملصق';
 
   session.addAlert({
@@ -320,19 +338,54 @@ async function handleRevoke(session, { remoteJid, originalId, key, stored, hint 
       } else {
         await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
       }
-      console.log(`[${session.userId}] ✅ Revoke reply sent.`);
+      console.log(`[${session.userId}] ✅ Revoke reply sent to ${remoteJid}`);
     } catch (e) {
-      try { await sock.sendMessage(remoteJid, { text: replyText }); } catch (e2) {
-        console.error(`[${session.userId}] ❌ Revoke reply failed:`, e2.message);
-      }
+      console.error(`[${session.userId}] ❌ Revoke reply error:`, e.message);
+      try {
+        await sock.sendMessage(remoteJid, { text: replyText });
+        console.log(`[${session.userId}] ✅ Revoke reply (no mention) sent.`);
+      } catch (e2) { console.error(`[${session.userId}] ❌ Revoke retry failed:`, e2.message); }
     }
+  } else {
+    console.warn(`[${session.userId}] ⚠️ Cannot reply to revoke: status=${session.status}, hasSock=${!!sock}`);
   }
   if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) { try { await fs.promises.unlink(stored.mediaPath); } catch {} }
   session.messageStore.delete(storeKey(remoteJid, originalId));
 }
 
+// Shared revoke/edit dispatcher for upsert + update events
+async function processProtocolMessage(session, { remoteJid, originalId, key, protocolType, editedMessage, hint }) {
+  let stored = session.messageStore.get(storeKey(remoteJid, originalId));
+  if (!stored) {
+    try {
+      const fetched = await session.rawSock?.getMessage?.({ remoteJid, id: originalId });
+      if (fetched) {
+        stored = {
+          text: extractText(fetched),
+          senderJid: null, senderPhone: 'unknown', senderName: 'unknown',
+          remoteJid, timestamp: Date.now()
+        };
+      }
+    } catch {}
+  }
+
+  const isEdit = protocolType === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT;
+  const isRevoke = protocolType === proto.Message.ProtocolMessage.Type.REVOKE;
+
+  if (isEdit && editedMessage) {
+    const newText = extractText(editedMessage);
+    if (newText && session.markProcessed(`edit:${remoteJid}:${originalId}:${newText.slice(0, 30)}`)) {
+      await handleEdit(session, { remoteJid, originalId, key, newText, stored, hint });
+    }
+  } else if (isRevoke) {
+    if (session.markProcessed(`revoke:${remoteJid}:${originalId}`)) {
+      await handleRevoke(session, { remoteJid, originalId, key, stored, hint });
+    }
+  }
+}
+
 // ============================================================
-// 6. Per-User WhatsApp Connection (with antiban mitigation)
+// 6. WhatsApp Connection
 // ============================================================
 async function connectUserWhatsApp(userId) {
   const session = getUserSession(userId);
@@ -361,34 +414,48 @@ async function connectUserWhatsApp(userId) {
       syncFullHistory: false,
       markOnlineOnConnect: false,
       getMessage: async (key) => {
-        const stored = session.messageStore.get(storeKey(key.remoteJid, key.id));
-        if (stored) {
-          return {
-            conversation: stored.text || '',
-            messageSecret: stored.messageSecret || undefined,
-          };
-        }
-        return null;
+        try {
+          const stored = session.messageStore.get(storeKey(key.remoteJid, key.id));
+          if (stored) {
+            // Return a minimal valid message structure that Baileys accepts
+            return { conversation: stored.text || '' };
+          }
+          // Try MongoDB session store
+          const s = await Session.findById(`u:${userId}:msg-${key.remoteJid}-${key.id}`);
+          if (s?.data) return JSON.parse(JSON.stringify(s.data), BufferJSON.reviver);
+          return undefined;
+        } catch { return undefined; }
       },
     });
 
-    // ✅ FIXED: Apply baileys-antiban flat config (v3) to solve circuitBreaker error
-    const sock = wrapSocket(rawSock, {
-      jidCanonicalizer: true,
-    });
+    session.rawSock = rawSock;
 
+    // Try to wrap with antiban; if it fails, use raw
+    let sock = rawSock;
+    if (wrapSocket) {
+      try {
+        sock = wrapSocket(rawSock, { jidCanonicalizer: true });
+      } catch (e) {
+        console.error(`[${userId}] ⚠️ wrapSocket failed, using raw socket:`, e.message);
+        sock = rawSock;
+      }
+    }
     session.sock = sock;
 
-    sock.ev.on('creds.update', saveCreds);
+    // 🔑 Register ALL listeners on rawSock.ev to bypass any wrapper issues
+    const ev = rawSock.ev;
 
-    sock.ev.on('connection.update', (update) => {
+    ev.on('creds.update', saveCreds);
+
+    ev.on('connection.update', (update) => {
       const { connection, lastDisconnect, qr } = update;
       if (qr) { session.qr = qr; session.status = 'awaiting_scan'; session.linkedPhone = null; }
       if (connection === 'open') {
         session.status = 'connected'; session.qr = null; session.reconnectAttempts = 0; session.isConnecting = false;
-        session.linkedPhone = (sock.user?.id || '').split(':')[0].split('@')[0] || null;
+        session.linkedPhone = (rawSock.user?.id || '').split(':')[0].split('@')[0] || null;
         console.log(`✅ [${userId}] WhatsApp connected: ${session.linkedPhone}`);
         User.findByIdAndUpdate(userId, { linkedPhone: session.linkedPhone }).catch(() => {});
+        session.connectionLock = false;
       }
       if (connection === 'close') {
         const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
@@ -402,7 +469,7 @@ async function connectUserWhatsApp(userId) {
         ];
 
         if (terminalCodes.includes(statusCode)) {
-          console.log(`[${userId}] 🔒 Terminal disconnect. Clearing corrupted session (users SAFE).`);
+          console.log(`[${userId}] 🔒 Terminal disconnect. Clearing session (users SAFE).`);
           session.status = 'needs_reauth';
           Session.deleteMany({ _id: { $regex: `^u:${userId}:` } }).catch(() => {});
           User.findByIdAndUpdate(userId, { linkedPhone: null }).catch(() => {});
@@ -419,64 +486,56 @@ async function connectUserWhatsApp(userId) {
     });
 
     // ============================================================
-    // messages.upsert
+    // messages.upsert — handles new messages AND wrapped protocol messages
     // ============================================================
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify' && type !== 'append') return;
       for (const msg of messages) {
         try {
           if (!msg.message) continue;
 
-          if (msg.message.protocolMessage) {
-            const p = msg.message.protocolMessage;
+          // 🔑 Unwrap wrappers first
+          const inner = unwrapMessage(msg.message);
+
+          // --- protocolMessage (edit / revoke) ---
+          if (inner.protocolMessage) {
+            const p = inner.protocolMessage;
             const remoteJid = p.key?.remoteJid || msg.key.remoteJid;
             const originalId = p.key?.id;
             if (!originalId) continue;
-
-            let stored = session.messageStore.get(storeKey(remoteJid, originalId));
-            if (!stored) {
-              try {
-                const fetched = await sock.getMessage({ remoteJid, id: originalId });
-                if (fetched) {
-                  stored = { text: extractText(fetched), senderJid: null, senderPhone: 'unknown', senderName: 'unknown', remoteJid, timestamp: Date.now() };
-                }
-              } catch {}
-            }
             const hint = msg.key.participant || msg.key.remoteJid;
-
-            if (p.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
-              const newText = extractText(p.editedMessage);
-              if (newText && session.markProcessed(`edit:${remoteJid}:${originalId}:${newText.slice(0, 20)}`)) {
-                await handleEdit(session, { remoteJid, originalId, key: msg.key, newText, stored, hint });
-              }
-              continue;
-            }
-            if (p.type === proto.Message.ProtocolMessage.Type.REVOKE) {
-              if (session.markProcessed(`revoke:${remoteJid}:${originalId}`)) {
-                await handleRevoke(session, { remoteJid, originalId, key: msg.key, stored, hint });
-              }
-              continue;
-            }
+            await processProtocolMessage(session, {
+              remoteJid, originalId,
+              key: msg.key,
+              protocolType: p.type,
+              editedMessage: p.editedMessage,
+              hint,
+            });
             continue;
           }
 
+          // --- editedMessage (some clients) ---
           if (msg.message.editedMessage) {
+            const em = msg.message.editedMessage;
             const remoteJid = msg.key.remoteJid;
             const originalId = msg.key.id;
-            const stored = session.messageStore.get(storeKey(remoteJid, originalId));
-            const newText = extractText(msg.message.editedMessage.message) || extractText(msg.message.editedMessage);
-            if (newText && session.markProcessed(`edit:${remoteJid}:${originalId}:${newText.slice(0, 20)}`)) {
-              await handleEdit(session, { remoteJid, originalId, key: msg.key, newText, stored, hint: msg.key.participant });
+            const hint = msg.key.participant;
+            const newText = extractText(em.message) || extractText(em);
+            if (newText && session.markProcessed(`edit:${remoteJid}:${originalId}:${newText.slice(0, 30)}`)) {
+              const stored = session.messageStore.get(storeKey(remoteJid, originalId));
+              await handleEdit(session, { remoteJid, originalId, key: msg.key, newText, stored, hint });
             }
             continue;
           }
 
+          // --- secretEncryptedMessage (edit in some versions) ---
           if (msg.message.secretEncryptedMessage?.secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT) {
+            const sem = msg.message.secretEncryptedMessage;
             const remoteJid = msg.key.remoteJid;
             const originalId = msg.key.id;
-            const stored = session.messageStore.get(storeKey(remoteJid, originalId));
-            const newText = extractText(msg.message.secretEncryptedMessage.editedMessage);
-            if (newText && session.markProcessed(`edit:${remoteJid}:${originalId}:${newText.slice(0, 20)}`)) {
+            const newText = extractText(sem.editedMessage);
+            if (newText && session.markProcessed(`edit:${remoteJid}:${originalId}:${newText.slice(0, 30)}`)) {
+              const stored = session.messageStore.get(storeKey(remoteJid, originalId));
               await handleEdit(session, { remoteJid, originalId, key: msg.key, newText, stored, hint: msg.key.participant });
             }
             continue;
@@ -484,30 +543,39 @@ async function connectUserWhatsApp(userId) {
 
           if (msg.key.fromMe) continue;
 
-          const text = extractText(msg.message);
-          const isImage = !!msg.message.imageMessage; const isVideo = !!msg.message.videoMessage;
-          const isAudio = !!msg.message.audioMessage; const isDocument = !!msg.message.documentMessage;
-          const isSticker = !!msg.message.stickerMessage;
+          // --- Regular message: store it for later edit/revoke detection ---
+          const text = extractText(inner);
+          const isImage = !!inner.imageMessage;
+          const isVideo = !!inner.videoMessage;
+          const isAudio = !!inner.audioMessage;
+          const isDocument = !!inner.documentMessage;
+          const isSticker = !!inner.stickerMessage;
           if (!text && !isImage && !isVideo && !isAudio && !isDocument && !isSticker) continue;
 
           const { jid, phone, name, isGroup, remoteJid } = getSenderInfo(msg);
           const timestamp = (msg.messageTimestamp || Date.now() / 1000) * 1000;
-          let mediaPath = null; let mediaType = '';
+          let mediaPath = null, mediaType = '';
 
           if (isImage || isVideo || isAudio || isDocument || isSticker) {
             try {
-              const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage });
-              const mime = msg.message.imageMessage?.mimetype || msg.message.videoMessage?.mimetype || msg.message.audioMessage?.mimetype || 'application/octet-stream';
+              const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: rawSock.updateMediaMessage });
+              const mime = inner.imageMessage?.mimetype || inner.videoMessage?.mimetype || inner.audioMessage?.mimetype || 'application/octet-stream';
               let ext = '.bin';
-              if (mime.includes('jpeg')) ext = '.jpg'; else if (mime.includes('png')) ext = '.png';
-              else if (mime.includes('mp4')) ext = '.mp4'; else if (mime.includes('ogg')) ext = '.ogg';
+              if (mime.includes('jpeg')) ext = '.jpg';
+              else if (mime.includes('png')) ext = '.png';
+              else if (mime.includes('mp4')) ext = '.mp4';
+              else if (mime.includes('ogg')) ext = '.ogg';
               else if (mime.includes('webp')) ext = '.webp';
               mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`);
-              if (isImage) mediaType = 'image'; else if (isVideo) mediaType = 'video';
-              else if (isAudio) mediaType = 'audio'; else if (isDocument) mediaType = 'document';
+              if (isImage) mediaType = 'image';
+              else if (isVideo) mediaType = 'video';
+              else if (isAudio) mediaType = 'audio';
+              else if (isDocument) mediaType = 'document';
               else if (isSticker) mediaType = 'sticker';
               await fs.promises.writeFile(mediaPath, buffer);
-            } catch {}
+            } catch (e) {
+              // Media download failed silently — the message is still stored as text
+            }
           }
 
           session.messageStore.set(storeKey(remoteJid, msg.key.id), {
@@ -516,7 +584,7 @@ async function connectUserWhatsApp(userId) {
             messageSecret: msg.message.messageSecret || null,
           });
 
-          if (session.messageStore.size > 1000) {
+          if (session.messageStore.size > 2000) {
             const oldestKey = session.messageStore.keys().next().value;
             const oldestData = session.messageStore.get(oldestKey);
             if (oldestData?.mediaPath && fs.existsSync(oldestData.mediaPath)) { try { await fs.promises.unlink(oldestData.mediaPath); } catch {} }
@@ -524,40 +592,60 @@ async function connectUserWhatsApp(userId) {
           }
         } catch (e) {
           if (!e.message?.includes('Bad MAC') && !e.message?.includes('MessageCounterError')) {
-            console.error(`[${userId}] message handler error:`, e.message);
+            console.error(`[${userId}] upsert handler error:`, e.message);
           }
         }
       }
     });
 
     // ============================================================
-    // messages.update
+    // messages.update — catches stub-based revokes and edits
     // ============================================================
-    sock.ev.on('messages.update', async (updates) => {
-      for (const { key, update: upd } of updates) {
+    ev.on('messages.update', async (updates) => {
+      for (const item of updates) {
         try {
-          if (!key || !upd) continue;
+          const key = item.key;
+          const upd = item.update || {};
+          if (!key) continue;
 
-          const remoteJid = upd.message?.protocolMessage?.key?.remoteJid || key.remoteJid;
-          const originalId = upd.message?.protocolMessage?.key?.id || key.id || upd.key?.id;
+          const remoteJid = key.remoteJid;
+          const originalId = key.id;
           if (!originalId) continue;
 
-          const stored = session.messageStore.get(storeKey(remoteJid, originalId));
-          const hint = key.participant || key.remoteJid;
-
+          // Revoke via messageStubType
           const isRevoke = upd.messageStubType === proto.WebMessageInfo.StubType.REVOKE
             || upd.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.REVOKE;
+
           if (isRevoke) {
             if (session.markProcessed(`revoke:${remoteJid}:${originalId}`)) {
+              const stored = session.messageStore.get(storeKey(remoteJid, originalId));
+              const hint = key.participant || key.remoteJid;
               await handleRevoke(session, { remoteJid, originalId, key, stored, hint });
             }
             continue;
           }
 
-          const newText = extractEditText(upd);
-          if (newText) {
-            if (session.markProcessed(`edit:${remoteJid}:${originalId}:${newText.slice(0, 20)}`)) {
-              await handleEdit(session, { remoteJid, originalId, key, newText, stored, hint });
+          // Edit via protocolMessage
+          if (upd.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
+            const p = upd.message.protocolMessage;
+            const hint = key.participant || key.remoteJid;
+            await processProtocolMessage(session, {
+              remoteJid: p.key?.remoteJid || remoteJid,
+              originalId: p.key?.id || originalId,
+              key,
+              protocolType: p.type,
+              editedMessage: p.editedMessage,
+              hint,
+            });
+            continue;
+          }
+
+          // Edit via secretEncryptedMessage
+          if (upd.message?.secretEncryptedMessage?.secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT) {
+            const newText = extractText(upd.message.secretEncryptedMessage.editedMessage);
+            if (newText && session.markProcessed(`edit:${remoteJid}:${originalId}:${newText.slice(0, 30)}`)) {
+              const stored = session.messageStore.get(storeKey(remoteJid, originalId));
+              await handleEdit(session, { remoteJid, originalId, key, newText, stored, hint: key.participant });
             }
           }
         } catch (e) {
@@ -568,11 +656,9 @@ async function connectUserWhatsApp(userId) {
       }
     });
 
-    sock.ev.on('CB:call', () => {});
-    if (sock.ws) {
-      sock.ws.on('error', (err) => {
-        console.error(`[${userId}] WS error:`, err.message);
-      });
+    ev.on('CB:call', () => {});
+    if (rawSock.ws) {
+      rawSock.ws.on('error', (err) => console.error(`[${userId}] WS error:`, err.message));
     }
 
     session.isConnecting = false;
@@ -582,7 +668,7 @@ async function connectUserWhatsApp(userId) {
     session.isConnecting = false;
     session.connectionLock = false;
     session.status = 'disconnected';
-    console.error(`[${userId}] WhatsApp Connection Error:`, err.message);
+    console.error(`[${userId}] Connection error:`, err.message);
     session.reconnectTimer = setTimeout(() => connectUserWhatsApp(userId).catch(console.error), 5000);
   }
 }
@@ -703,7 +789,8 @@ app.get('/api/admin/stats', isAdmin, async (req, res) => {
 app.get('/api/admin/users', isAdmin, async (req, res) => { res.json(await User.find({}, '-password').sort({ createdAt: -1 })); });
 
 app.get('/api/admin/sessions', isAdmin, (req, res) => {
-  const list = []; for (const [userId, s] of userSessions) list.push({ userId, status: s.status, linkedPhone: s.linkedPhone, alertsCount: s.alerts.length, messageStoreSize: s.messageStore.size });
+  const list = [];
+  for (const [userId, s] of userSessions) list.push({ userId, status: s.status, linkedPhone: s.linkedPhone, alertsCount: s.alerts.length, messageStoreSize: s.messageStore.size });
   res.json(list);
 });
 
@@ -753,22 +840,20 @@ app.post('/api/admin/fix-session', isAdmin, async (req, res) => {
     }
     const result = await Session.deleteMany({ _id: { $regex: `^u:${userId}:` } });
     await User.findByIdAndUpdate(userId, { linkedPhone: null }).catch(() => {});
-    res.json({
-      success: true,
-      message: `تم مسح ${result.deletedCount} سجل جلسة تالف. الحساب آمن.`,
-      deletedSessions: result.deletedCount,
-      note: 'المستخدم يحتاج فقط إعادة مسح QR'
-    });
+    res.json({ success: true, message: `تم مسح ${result.deletedCount} سجل جلسة تالف.`, deletedSessions: result.deletedCount });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
 app.post('/api/admin/send-message', isAdmin, async (req, res) => {
   const { userId, phone, message } = req.body;
-  let targetUser; if (userId) targetUser = await User.findById(userId); else if (phone) targetUser = await User.findOne({ phone });
+  let targetUser;
+  if (userId) targetUser = await User.findById(userId);
+  else if (phone) targetUser = await User.findOne({ phone });
   if (!targetUser) return res.status(404).json({ message: 'المستخدم غير موجود' });
   const session = userSessions.get(String(targetUser._id));
   if (!session || session.status !== 'connected' || !session.sock) return res.status(400).json({ message: 'واتساب المستخدم غير متصل' });
-  try { await session.sock.sendMessage(`${targetUser.phone}@s.whatsapp.net`, { text: message }); res.json({ success: true, message: 'تم إرسال الرسالة' }); } catch (e) { res.status(500).json({ success: false, message: 'فشل الإرسال', error: e.message }); }
+  try { await session.sock.sendMessage(`${targetUser.phone}@s.whatsapp.net`, { text: message }); res.json({ success: true, message: 'تم إرسال الرسالة' }); }
+  catch (e) { res.status(500).json({ success: false, message: 'فشل الإرسال', error: e.message }); }
 });
 
 // ============================================================
@@ -790,7 +875,7 @@ setInterval(async () => {
     for (const user of users) {
       const s = userSessions.get(String(user._id));
       if (s?.status === 'connected' && s.sock) {
-        try { await s.sock.sendMessage(`${user.phone}@s.whatsapp.net`, { text: `⚠️ *تنبيه هام* ⚠️\n\nعزيزي ${user.name}،\nاشتراكك في NOVENT سينتهي بتاريخ ${formatDate(user.subscriptionEndDate)}.\nيرجى التجديد لتجنب انقطاع الخدمة.` }); } catch {}
+        try { await s.sock.sendMessage(`${user.phone}@s.whatsapp.net`, { text: `⚠️ *تنبيه هام* ⚠️\n\nعزيزي ${user.name}،\nاشتراكك سينتهي بتاريخ ${formatDate(user.subscriptionEndDate)}.` }); } catch {}
       }
     }
   } catch {}
@@ -831,16 +916,15 @@ app.get('/qr', async (req, res) => {
         <style>body { font-family: sans-serif; background: #121A25; color: #00E5FF; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
         .box { background: #1a2536; padding: 30px; border-radius: 12px; box-shadow: 0 0 20px rgba(0,229,255,0.1); text-align: center; width: 320px; }
         input { width: 100%; padding: 12px; margin: 10px 0; border-radius: 6px; border: 1px solid #334; background: #0d131c; color: #fff; box-sizing: border-box; outline: none; font-size: 14px; }
-        input:focus { border-color: #00E5FF; } button { width: 100%; padding: 12px; background: #00E5FF; color: #000; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; margin-top: 10px; transition: 0.3s; font-size: 16px; }
-        button:hover { background: #00b8cc; } h2 { margin-top: 0; font-size: 22px; letter-spacing: 1px; } #error { color: #ff4444; font-size: 13px; margin-top: 15px; display: none; font-weight: bold; }</style></head>
-        <body><div class="box"><h2>ربط الواتساب</h2><p style="color:#8892B0; font-size: 13px;">أدخل بيانات حسابك لعرض الباركود الخاص بك</p>
+        input:focus { border-color: #00E5FF; } button { width: 100%; padding: 12px; background: #00E5FF; color: #000; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; margin-top: 10px; font-size: 16px; }</style></head>
+        <body><div class="box"><h2>ربط الواتساب</h2>
         <input type="text" id="phone" placeholder="رقم الهاتف" /><input type="password" id="password" placeholder="كلمة المرور" />
-        <button onclick="login()">دخول وعرض الباركود</button><div id="error"></div></div>
+        <button onclick="login()">دخول وعرض الباركود</button><div id="error" style="color:#f44;font-size:13px;margin-top:15px"></div></div>
         <script>async function login() { const phone = document.getElementById('phone').value; const password = document.getElementById('password').value; const errDiv = document.getElementById('error'); const btn = document.querySelector('button');
-        if (!phone || !password) { errDiv.style.display = 'block'; errDiv.innerText = 'يرجى إدخال الرقم وكلمة المرور'; return; } btn.innerText = 'جاري التحقق...'; btn.disabled = true; errDiv.style.display = 'none';
+        if (!phone || !password) { errDiv.innerText = 'يرجى إدخال الرقم وكلمة المرور'; return; } btn.disabled = true;
         try { const res = await fetch('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone, password }) }); const data = await res.json();
-        if (data.token) { window.location.href = '/qr?token=' + data.token; } else { errDiv.style.display = 'block'; errDiv.innerText = data.message || 'بيانات الدخول غير صحيحة'; btn.innerText = 'دخول وعرض الباركود'; btn.disabled = false; }
-        } catch (e) { errDiv.style.display = 'block'; errDiv.innerText = 'حدث خطأ في الاتصال بالسيرفر'; btn.innerText = 'دخول وعرض الباركود'; btn.disabled = false; } }</script></body></html>
+        if (data.token) { window.location.href = '/qr?token=' + data.token; } else { errDiv.innerText = data.message || 'بيانات خاطئة'; btn.disabled = false; }
+        } catch (e) { errDiv.innerText = 'خطأ في الاتصال'; btn.disabled = false; } }</script></body></html>
       `);
     }
 
@@ -850,32 +934,27 @@ app.get('/qr', async (req, res) => {
     }
     if (!session.qr) {
       if (session.status !== 'connecting' && session.status !== 'awaiting_scan') connectUserWhatsApp(userId).catch(console.error);
-      return res.send(`<html dir="rtl"><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"></head><body style="text-align:center;padding:40px;background:#121A25;color:#00E5FF;font-family:sans-serif"><h2>⏳ جاري تهيئة الواتساب...</h2><p style="color:#8892B0">ستتم إعادة المحاولة تلقائياً كل ثانيتين.</p></body></html>`);
+      return res.send(`<html dir="rtl"><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"></head><body style="text-align:center;padding:40px;background:#121A25;color:#00E5FF;font-family:sans-serif"><h2>⏳ جاري التهيئة...</h2></body></html>`);
     }
     const qrImage = await QRCode.toDataURL(session.qr, { width: 320, margin: 2 });
-    res.send(`<html dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="font-family:sans-serif;text-align:center;padding:10px;background:#121A25;margin:0;color:#00E5FF"><h2 style="letter-spacing:2px;font-size:16px;">SCAN_TO_LINK</h2><img src="${qrImage}" style="border:4px solid #00E5FF;border-radius:12px;box-shadow:0 0 20px rgba(0,229,255,0.4);max-width:90%" /><p style="color:#8892B0;font-size:10px;margin-top:10px;letter-spacing:1px;">AUTO_REFRESH_IN_15S</p><script>setTimeout(()=>location.reload(),15000)</script></body></html>`);
+    res.send(`<html dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="font-family:sans-serif;text-align:center;padding:10px;background:#121A25;margin:0;color:#00E5FF"><h2 style="font-size:16px;">SCAN_TO_LINK</h2><img src="${qrImage}" style="border:4px solid #00E5FF;border-radius:12px;max-width:90%" /><p style="color:#8892B0;font-size:10px;margin-top:10px;">AUTO_REFRESH_IN_15S</p><script>setTimeout(()=>location.reload(),15000)</script></body></html>`);
   } catch (e) { res.status(500).send(`<pre style="color:red;background:#111;padding:20px">${e.message}</pre>`); }
 });
 
 // ============================================================
 // 14. Server Start
 // ============================================================
-process.on('uncaughtException', (err) => {
-  console.error('⚠️ uncaughtException:', err.message);
-});
-process.on('unhandledRejection', (err) => {
-  console.error('⚠️ unhandledRejection:', err?.message || err);
-});
+process.on('uncaughtException', (err) => { console.error('⚠️ uncaughtException:', err.message); });
+process.on('unhandledRejection', (err) => { console.error('⚠️ unhandledRejection:', err?.message || err); });
 
 app.listen(PORT, async () => {
-  console.log(`🚀 NOVENT V19 Server listening on port ${PORT}`);
+  console.log(`🚀 NOVENT V20 listening on port ${PORT}`);
   console.log(`📦 users collection: PROTECTED`);
-  console.log(`🔑 sessions collection: corrupted Baileys keys only`);
   try {
     const ids = await Session.distinct('_id', { _id: /^u:[^:]+:creds$/ });
     const userIds = ids.map(id => id.match(/^u:([^:]+):creds$/)?.[1]).filter(Boolean);
     if (userIds.length) {
-      console.log(`🔄 Reconnecting ${userIds.length} WhatsApp session(s)...`);
+      console.log(`🔄 Reconnecting ${userIds.length} session(s)...`);
       for (const uid of userIds) {
         try { await connectUserWhatsApp(uid); } catch (e) { console.error(`Reconnect ${uid} failed:`, e.message); }
         await new Promise(r => setTimeout(r, 1500));
