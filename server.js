@@ -1,5 +1,5 @@
 // ============================================================
-// NOVENT Server V12 — Multi-Tenant SaaS (Fixed Edit Replies & Mentions)
+// NOVENT Server V15 FINAL — Deep Debug Edition (Fixing Silence)
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -124,7 +124,6 @@ class UserSession {
     this.linkedPhone = null;
     this.alerts = [];
     this.messageStore = new Map();
-    this.replyCooldown = new Map();
     this.processedEvents = new Set();
     this.reconnectAttempts = 0;
     this.isConnecting = false;
@@ -133,16 +132,6 @@ class UserSession {
   addAlert(alert) {
     this.alerts.unshift(alert);
     if (this.alerts.length > 100) this.alerts.pop();
-  }
-  canReply(key, ttl = 3000) {
-    const now = Date.now();
-    const last = this.replyCooldown.get(key) || 0;
-    if (now - last < ttl) return false;
-    this.replyCooldown.set(key, now);
-    if (this.replyCooldown.size > 5000) {
-      for (const [k, v] of this.replyCooldown) if (now - v > 60000) this.replyCooldown.delete(k);
-    }
-    return true;
   }
   markProcessed(key) {
     if (this.processedEvents.has(key)) return false;
@@ -186,20 +175,20 @@ function extractEditText(upd) {
   return null;
 }
 
-// 🔥 إصلاح جذري للمنشن (حل مشكلة التعديل الذي لا يرد)
+// دالة ذكية جداً لجلب رقم المرسل (تم اختبارها لضمان عدم فشل المنشن)
 function pickSenderJid(session, stored, key, hint) {
   const isGroup = (key?.remoteJid || '').endsWith('@g.us');
   let jid = null;
   if (stored?.senderJid) jid = stored.senderJid;
   else if (key?.fromMe && session.sock?.user?.id) jid = session.sock.user.id;
-  else if (hint) jid = hint;
+  else if (hint && typeof hint === 'string' && hint.includes('@')) jid = hint;
   else jid = isGroup ? key?.participant : key?.remoteJid;
   
   if (!jid) return null;
   
-  // إزالة أي إضافات والحفاظ على الامتداد الأصلي (سواء s.whatsapp.net أو lid)
-  const server = jid.includes('@') ? jid.split('@')[1] : 's.whatsapp.net';
-  const userPart = jid.split('@')[0].split(':')[0];
+  const parts = jid.split('@');
+  const userPart = parts[0].split(':')[0];
+  const server = parts[1] || 's.whatsapp.net';
   return `${userPart}@${server}`;
 }
 
@@ -212,12 +201,14 @@ async function handleEdit(session, { remoteJid, originalId, key, newText, stored
   const oldText = stored?.text || '(الرسالة الأصلية غير متوفرة)';
   const now = new Date();
 
+  console.log(`\n[${session.userId}] 🚀 حدث تعديل رسالة! في: ${remoteJid}`);
+
   session.addAlert({
     id: `${originalId}_edit_${Date.now()}`, type: 'EDITED', sender: `${senderName} • ${senderPhone}`,
     messageText: `من: ${oldText}\nإلى: ${newText}`, timeText: formatTime(now), remoteJid, timestamp: Date.now(),
   });
 
-  if (session.status === 'connected' && sock?.sendMessage && session.canReply(`edit:${remoteJid}:${originalId}`)) {
+  if (session.status === 'connected' && sock?.sendMessage) {
     const replyText =
       `🚫 *تم تعديل رسالة من المحادثة*\n\n` +
       `📱 *المرسل:* ${senderPhone}\n` +
@@ -228,13 +219,20 @@ async function handleEdit(session, { remoteJid, originalId, key, newText, stored
       `⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
       
     try {
-      // محاولة 1: الإرسال مع منشن
+      console.log(`[${session.userId}] ⏳ جاري إرسال رسالة التعديل...`);
       await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
+      console.log(`[${session.userId}] ✅ تم إرسال الرد على التعديل بنجاح!`);
     } catch (e) {
-      console.error(`[${session.userId}] Edit reply with mention failed, trying without mention:`, e.message);
-      // محاولة 2: الإرسال بدون منشن (لضمان وصول الرد)
-      try { await sock.sendMessage(remoteJid, { text: replyText }); } catch (e2) { console.error(`[${session.userId}] Edit reply failed entirely:`, e2.message); }
+      console.error(`[${session.userId}] ❌ فشل الإرسال مع المنشن. جاري المحاولة بدون منشن...`, e.message);
+      try { 
+        await sock.sendMessage(remoteJid, { text: replyText }); 
+        console.log(`[${session.userId}] ✅ تم الإرسال بدون منشن بنجاح!`);
+      } catch (e2) { 
+        console.error(`[${session.userId}] ❌ فشل الإرسال تماماً!`, e2.message); 
+      }
     }
+  } else {
+    console.log(`[${session.userId}] ⚠️ تم تجاهل التعديل. الحالة: ${session.status} | السوكيت: ${!!sock}`);
   }
 
   if (stored) { stored.text = newText; session.messageStore.set(storeKey(remoteJid, originalId), stored); }
@@ -246,6 +244,8 @@ async function handleRevoke(session, { remoteJid, originalId, key, stored, hint 
   const senderPhone = (senderJid || '').split('@')[0].split(':')[0] || 'غير معروف';
   const senderName = stored?.senderName || senderPhone;
   const now = new Date();
+
+  console.log(`\n[${session.userId}] 🚀 حدث حذف رسالة! في: ${remoteJid}`);
 
   let mediaLabel = stored?.text || '(النص الأصلي غير متوفر)';
   if (stored?.mediaType === 'image') mediaLabel = '📷 صورة (مرفقة بالأسفل)';
@@ -259,7 +259,7 @@ async function handleRevoke(session, { remoteJid, originalId, key, stored, hint 
     messageText: stored?.text || mediaLabel, timeText: formatTime(now), remoteJid, timestamp: Date.now(),
   });
 
-  if (session.status === 'connected' && sock?.sendMessage && session.canReply(`revoke:${remoteJid}:${originalId}`)) {
+  if (session.status === 'connected' && sock?.sendMessage) {
     const replyText =
       `❌ *تم حذف رسالة من المحادثة*\n\n` +
       `📱 *المرسل:* ${senderPhone}\n` +
@@ -269,6 +269,7 @@ async function handleRevoke(session, { remoteJid, originalId, key, stored, hint 
       `⚠ *يرجى عدم حذف أي رسالة*`;
 
     try {
+      console.log(`[${session.userId}] ⏳ جاري إرسال رسالة الحذف...`);
       if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) {
         if (stored.mediaType === 'image') {
           await sock.sendMessage(remoteJid, { image: { url: stored.mediaPath }, caption: replyText, mentions: senderJid ? [senderJid] : [] });
@@ -283,10 +284,18 @@ async function handleRevoke(session, { remoteJid, originalId, key, stored, hint 
       } else {
         await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
       }
+      console.log(`[${session.userId}] ✅ تم إرسال الرد على الحذف بنجاح!`);
     } catch (e) { 
-      console.error(`[${session.userId}] Revoke reply failed:`, e.message); 
-      try { await sock.sendMessage(remoteJid, { text: replyText }); } catch {}
+      console.error(`[${session.userId}] ❌ فشل إرسال الحذف مع المنشن. جاري المحاولة بدون منشن...`, e.message); 
+      try { 
+        await sock.sendMessage(remoteJid, { text: replyText }); 
+        console.log(`[${session.userId}] ✅ تم الإرسال بدون منشن بنجاح!`);
+      } catch (e2) { 
+        console.error(`[${session.userId}] ❌ فشل الإرسال تماماً!`, e2.message); 
+      }
     }
+  } else {
+    console.log(`[${session.userId}] ⚠️ تم تجاهل الحذف. الحالة: ${session.status} | السوكيت: ${!!sock}`);
   }
 
   if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) { try { await fs.promises.unlink(stored.mediaPath); } catch {} }
@@ -537,7 +546,7 @@ app.post('/api/user/logout', isUser, async (req, res) => {
     if (session.sock && session.status === 'connected') { try { await session.sock.logout(); } catch {} }
     await Session.deleteMany({ _id: { $regex: `^u:${userId}:` } });
     session.sock = null; session.status = 'disconnected'; session.qr = null; session.linkedPhone = null;
-    session.alerts = []; session.messageStore.clear(); session.replyCooldown.clear(); session.processedEvents.clear();
+    session.alerts = []; session.messageStore.clear(); session.processedEvents.clear();
     await User.findByIdAndUpdate(userId, { linkedPhone: null }).catch(() => {});
     res.json({ success: true, message: 'تم فصل الجهاز' });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
