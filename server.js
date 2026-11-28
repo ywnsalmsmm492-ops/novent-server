@@ -1,5 +1,5 @@
 // ============================================================
-// NOVENT Server V24 — Stable SaaS (Fixed QR + Notifications)
+// NOVENT Server V24 — Stable SaaS (Smart QR + Notifications)
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -129,18 +129,10 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
 
 // ============ SESSION MANAGER ============
 const userSessions = new Map();
-
 class UserSession {
   constructor(userId) {
-    this.userId = userId;
-    this.sock = null;
-    this.qr = null;
-    this.status = 'disconnected';
-    this.linkedPhone = null;
-    this.alerts = [];
-    this.messageStore = new Map();
-    this.isConnecting = false;
-    this.error = null; // تتبع الأخطاء
+    this.userId = userId; this.sock = null; this.qr = null; this.status = 'disconnected';
+    this.linkedPhone = null; this.alerts = []; this.messageStore = new Map(); this.isConnecting = false; this.error = null;
   }
   addAlert(a) { this.alerts.unshift(a); if (this.alerts.length > 100) this.alerts.pop(); }
 }
@@ -155,7 +147,6 @@ async function useMongoAuthState(userId) {
   const readData  = async (k) => (await BaileysAuth.findById(`${userId}:${k}`).lean())?.data;
   const writeData = async (k, v) => BaileysAuth.findByIdAndUpdate(`${userId}:${k}`, { data: v }, { upsert: true });
   const removeData = async (k) => BaileysAuth.deleteOne({ _id: `${userId}:${k}` });
-
   const creds = (await readData('creds')) || initAuthCreds();
   const keys = {
     get: async (type, ids) => {
@@ -171,8 +162,7 @@ async function useMongoAuthState(userId) {
       const tasks = [];
       for (const cat of Object.keys(data)) {
         for (const id of Object.keys(data[cat])) {
-          const v = data[cat][id];
-          const k = `${cat}-${id}`;
+          const v = data[cat][id]; const k = `${cat}-${id}`;
           tasks.push(v ? writeData(k, v) : removeData(k));
         }
       }
@@ -186,24 +176,17 @@ async function useMongoAuthState(userId) {
 async function connectUserWhatsApp(userId) {
   const session = getUserSession(userId);
   if (session.isConnecting || session.status === 'connected') return;
-  session.isConnecting = true;
-  session.status = 'connecting';
-  session.error = null;
+  session.isConnecting = true; session.status = 'connecting'; session.error = null;
 
   try {
     const { state, saveCreds } = await useMongoAuthState(userId);
-    let version;
-    try { version = (await fetchLatestBaileysVersion()).version; } catch (e) { console.warn('Fallback version'); }
+    let version; try { version = (await fetchLatestBaileysVersion()).version; } catch (e) {}
 
     session.sock = makeWASocket({
       version,
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
-      printQRInTerminal: false,
-      logger: pino({ level: 'silent' }),
-      browser: ['NOVENT', 'Chrome', '1.0.0'],
-      syncFullHistory: false,
-      connectTimeoutMs: 60000,
-      keepAliveIntervalMs: 15000,
+      printQRInTerminal: false, logger: pino({ level: 'silent' }), browser: ['NOVENT', 'Chrome', '1.0.0'],
+      syncFullHistory: false, connectTimeoutMs: 60000, keepAliveIntervalMs: 15000,
       getMessage: async (key) => {
         const s = session.messageStore.get(storeKey(key.remoteJid, key.id));
         return s?.rawMessage || { conversation: s?.text || '' };
@@ -218,24 +201,20 @@ async function connectUserWhatsApp(userId) {
       if (connection === 'open') {
         session.status = 'connected'; session.qr = null; session.isConnecting = false; session.error = null;
         session.linkedPhone = (session.sock.user?.id || '').split(':')[0].split('@')[0] || null;
-        console.log(`✅ [${userId}] connected: ${session.linkedPhone}`);
+        console.log(`✅ [${userId}] connected`);
       }
       if (connection === 'close') {
         const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
         session.isConnecting = false; session.qr = null;
         if (code === DisconnectReason.loggedOut) {
-          session.status = 'needs_reauth';
-          BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
+          session.status = 'needs_reauth'; BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
         } else {
-          session.status = 'disconnected';
-          setTimeout(() => connectUserWhatsApp(userId).catch(console.error), 5000);
+          session.status = 'disconnected'; setTimeout(() => connectUserWhatsApp(userId).catch(console.error), 5000);
         }
       }
     });
 
-    // ==========================================
     // استقبال الرسائل
-    // ==========================================
     session.sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify') return;
       for (const msg of messages) {
@@ -249,15 +228,12 @@ async function connectUserWhatsApp(userId) {
             if (!newText) continue;
             const now = new Date();
             session.addAlert({ id: `${tk.id}_edit_${Date.now()}`, type: 'EDITED', sender: `${stored.senderName} • ${stored.senderPhone}`, messageText: `من: ${stored.text}\nإلى: ${newText}`, timeText: formatTime(now), remoteJid: tk.remoteJid, timestamp: Date.now() });
-            const reply = `🚫 *تم تعديل رسالة من المحادثة*\n\n📱 *المرسل:* ${stored.senderPhone}\n👤 *الاسم:* ${stored.senderName}\n✉ *قبل التعديل:* ${stored.text}\n📝 *بعد التعديل:* ${newText}\n🕒 *${formatDate(now)} — ${formatTime(now)}*\n\n⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
-            await session.sock.sendMessage(tk.remoteJid, { text: reply, mentions: stored.senderJid ? [stored.senderJid] : [] });
+            await session.sock.sendMessage(tk.remoteJid, { text: `🚫 *تم تعديل رسالة*\n\n📱 ${stored.senderPhone}\n✉ قبل: ${stored.text}\n📝 بعد: ${newText}\n🕒 ${formatDate(now)} — ${formatTime(now)}`, mentions: stored.senderJid ? [stored.senderJid] : [] });
             stored.text = newText; session.messageStore.set(storeKey(tk.remoteJid, tk.id), stored);
             continue;
           }
-
           if (msg.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
-            const p = msg.message.protocolMessage;
-            const rid = p.key?.remoteJid || msg.key.remoteJid;
+            const p = msg.message.protocolMessage; const rid = p.key?.remoteJid || msg.key.remoteJid;
             const stored = session.messageStore.get(storeKey(rid, p.key?.id));
             const newText = extractText(p.editedMessage?.message);
             if (newText && stored) {
@@ -268,54 +244,34 @@ async function connectUserWhatsApp(userId) {
             }
             continue;
           }
-
           if (msg.key.fromMe || !msg.message) continue;
-          const text = extractText(msg.message);
-          const isImage = !!msg.message.imageMessage;
-          const isVideo = !!msg.message.videoMessage;
-          const isAudio = !!msg.message.audioMessage;
+          const text = extractText(msg.message); const isImage = !!msg.message.imageMessage; const isVideo = !!msg.message.videoMessage; const isAudio = !!msg.message.audioMessage;
           if (!text && !isImage && !isVideo && !isAudio) continue;
-
           const { jid, phone, name, isGroup, remoteJid } = getSenderInfo(msg);
           let mediaPath = null, mediaType = '';
-
           if (isImage || isVideo || isAudio) {
             try {
               const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: session.sock.updateMediaMessage });
               const mime = msg.message.imageMessage?.mimetype || msg.message.videoMessage?.mimetype || msg.message.audioMessage?.mimetype || 'application/octet-stream';
-              let ext = '.bin';
-              if (mime.includes('jpeg')) ext = '.jpg'; else if (mime.includes('png')) ext = '.png'; else if (mime.includes('mp4')) ext = '.mp4'; else if (mime.includes('ogg')) ext = '.ogg';
-              mediaType = isImage ? 'image' : isVideo ? 'video' : 'audio';
-              mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`);
+              let ext = '.bin'; if (mime.includes('jpeg')) ext = '.jpg'; else if (mime.includes('png')) ext = '.png'; else if (mime.includes('mp4')) ext = '.mp4'; else if (mime.includes('ogg')) ext = '.ogg';
+              mediaType = isImage ? 'image' : isVideo ? 'video' : 'audio'; mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`);
               fs.writeFileSync(mediaPath, buf);
             } catch {}
           }
-
-          session.messageStore.set(storeKey(remoteJid, msg.key.id), {
-            text: text || (isImage ? 'صورة' : isVideo ? 'فيديو' : isAudio ? 'تسجيل صوتي' : 'ملف'),
-            mediaType, mediaPath, senderJid: jid, senderPhone: phone, senderName: name, isGroup, remoteJid,
-            timestamp: (msg.messageTimestamp || Date.now() / 1000) * 1000,
-            rawMessage: msg.message,
-            messageSecret: msg.message.messageContextInfo?.messageSecret || null
-          });
-        } catch (e) { console.error(`[${userId}] upsert:`, e.message); }
+          session.messageStore.set(storeKey(remoteJid, msg.key.id), { text: text || (isImage ? 'صورة' : isVideo ? 'فيديو' : isAudio ? 'تسجيل صوتي' : 'ملف'), mediaType, mediaPath, senderJid: jid, senderPhone: phone, senderName: name, isGroup, remoteJid, timestamp: (msg.messageTimestamp || Date.now() / 1000) * 1000, rawMessage: msg.message, messageSecret: msg.message.messageContextInfo?.messageSecret || null });
+        } catch (e) {}
       }
     });
 
-    // ==========================================
-    // الحذف والتعديل
-    // ==========================================
+    // الحذف
     session.sock.ev.on('messages.update', async (updates) => {
       for (const { key, update } of updates) {
         if (!key || !update) continue;
-        const { remoteJid, id } = key;
-        const stored = session.messageStore.get(storeKey(remoteJid, id));
-
+        const { remoteJid, id } = key; const stored = session.messageStore.get(storeKey(remoteJid, id));
         const isRevoke = update.messageStubType === proto.WebMessageInfo.StubType.REVOKE || (update.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.REVOKE);
         if (isRevoke) {
-          const now = new Date();
-          let label = stored?.text || '(غير متوفر)';
-          if (stored?.mediaType === 'image') label = '📷 صورة (مرفقة)'; else if (stored?.mediaType === 'video') label = '🎥 فيديو (مرفق)'; else if (stored?.mediaType === 'audio') label = '🎙️ صوتية (مرفقة)';
+          const now = new Date(); let label = stored?.text || '(غير متوفر)';
+          if (stored?.mediaType === 'image') label = '📷 صورة'; else if (stored?.mediaType === 'video') label = '🎥 فيديو'; else if (stored?.mediaType === 'audio') label = '🎙️ صوتية';
           session.addAlert({ id, type: 'DELETED', sender: `${stored?.senderName || 'غير معروف'} • ${stored?.senderPhone || ''}`, messageText: label, timeText: formatTime(now), remoteJid, timestamp: Date.now() });
           try {
             const reply = `❌ *تم حذف رسالة*\n\n📱 ${stored?.senderPhone || ''}\n👤 ${stored?.senderName || ''}\n✉ قبل الحذف: ${label}\n🕒 ${formatDate(now)} — ${formatTime(now)}\n\n⚠ *يرجى عدم حذف أي رسالة*`;
@@ -326,28 +282,23 @@ async function connectUserWhatsApp(userId) {
               else if (stored.mediaType === 'audio') { await session.sock.sendMessage(remoteJid, { text: reply, mentions }); await session.sock.sendMessage(remoteJid, { audio: { url: stored.mediaPath }, mimetype: 'audio/ogg; codecs=opus', ptt: true }); }
               else await session.sock.sendMessage(remoteJid, { text: reply, mentions });
             } else await session.sock.sendMessage(remoteJid, { text: reply, mentions });
-          } catch (e) { console.error('delete reply:', e.message); }
+          } catch {}
           if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) { try { fs.unlinkSync(stored.mediaPath); } catch {} }
-          session.messageStore.delete(storeKey(remoteJid, id));
-          continue;
+          session.messageStore.delete(storeKey(remoteJid, id)); continue;
         }
-
         let newText = null;
         if (update.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) newText = extractText(update.message.protocolMessage.editedMessage?.message);
         else if (update.message?.editedMessage) newText = extractText(update.message.editedMessage.message) || extractText(update.message.editedMessage);
         if (newText) {
-          const now = new Date();
-          const oldText = stored?.text || '(غير متوفر)';
+          const now = new Date(); const oldText = stored?.text || '(غير متوفر)';
           session.addAlert({ id: `${id}_edit_${Date.now()}`, type: 'EDITED', sender: `${stored?.senderName || 'غير معروف'} • ${stored?.senderPhone || ''}`, messageText: `من: ${oldText}\nإلى: ${newText}`, timeText: formatTime(now), remoteJid, timestamp: Date.now() });
-          try { await session.sock.sendMessage(remoteJid, { text: `🚫 *تم تعديل رسالة*\n\n📱 ${stored?.senderPhone || ''}\n✉ قبل: ${oldText}\n📝 بعد: ${newText}\n🕒 ${formatDate(now)} — ${formatTime(now)}`, mentions: stored?.senderJid ? [stored.senderJid] : [] }); } catch (e) {}
+          try { await session.sock.sendMessage(remoteJid, { text: `🚫 *تم تعديل رسالة*\n\n📱 ${stored?.senderPhone || ''}\n✉ قبل: ${oldText}\n📝 بعد: ${newText}\n🕒 ${formatDate(now)} — ${formatTime(now)}`, mentions: stored?.senderJid ? [stored.senderJid] : [] }); } catch {}
           if (stored) { stored.text = newText; session.messageStore.set(storeKey(remoteJid, id), stored); }
         }
       }
     });
-
   } catch (err) {
     session.isConnecting = false; session.status = 'disconnected'; session.error = err.message;
-    console.error(`[${userId}] connect:`, err.message);
     setTimeout(() => connectUserWhatsApp(userId).catch(console.error), 5000);
   }
 }
@@ -355,43 +306,24 @@ async function connectUserWhatsApp(userId) {
 // ============ USER ROUTES ============
 app.post('/api/user/connect', isUser, (req, res) => {
   const s = getUserSession(req.user.id);
-  if (s.status === 'connected') return res.json({ success: true, status: 'connected', linkedPhone: s.linkedPhone });
+  if (s.status === 'connected') return res.json({ success: true, status: 'connected' });
   connectUserWhatsApp(req.user.id).catch(console.error);
   res.json({ success: true, status: 'connecting' });
 });
 
 app.get('/api/user/dashboard', isUser, (req, res) => {
   const s = getUserSession(req.user.id);
-  res.json({
-    status: s.status === 'connected' ? 'متصل' : s.status === 'awaiting_scan' ? 'بانتظار المسح' : 'غير متصل',
-    connectionStatus: s.status, linkedPhone: s.linkedPhone,
-    deletedCount: s.alerts.filter(a => a.type === 'DELETED').length, editedCount: s.alerts.filter(a => a.type === 'EDITED').length,
-    alerts: s.alerts.slice(0, 50),
-  });
+  res.json({ status: s.status, linkedPhone: s.linkedPhone, alerts: s.alerts.slice(0, 50) });
 });
 
-app.post('/api/user/logout', isUser, async (req, res) => {
-  const s = getUserSession(req.user.id);
-  try {
-    if (s.sock && s.status === 'connected') await s.sock.logout().catch(() => {});
-    s.status = 'disconnected'; s.qr = null; s.linkedPhone = null; s.alerts = []; s.messageStore.clear();
-    await BaileysAuth.deleteMany({ _id: { $regex: `^${req.user.id}:` } });
-    res.json({ success: true, message: 'تم فصل الجهاز' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-// ============ QR ROUTES ============
+// ============ SMART QR PAGE ============
 app.get('/api/qr/status', async (req, res) => {
   const token = req.query.token;
   if (!token) return res.status(401).json({ error: 'Missing token' });
   try {
     const d = jwt.verify(token, JWT_SECRET);
     const s = getUserSession(d.id);
-    res.json({ 
-      status: s.status, 
-      qr: s.qr ? await QRCode.toDataURL(s.qr, { width: 320, margin: 2 }) : null,
-      error: s.error
-    });
+    res.json({ status: s.status, qr: s.qr ? await QRCode.toDataURL(s.qr, { width: 320, margin: 2 }) : null, error: s.error });
   } catch { res.status(401).json({ error: 'Invalid token' }); }
 });
 
@@ -400,36 +332,104 @@ app.get('/qr', (req, res) => {
     <!DOCTYPE html>
     <html dir="rtl">
     <head>
-      <meta charset="utf-8">
-      <meta name="viewport" content="width=device-width,initial-scale=1">
-      <title>NOVENT - مسح الباركود</title>
+      <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NOVENT - مسح الباركود</title>
       <style>
         body { font-family: sans-serif; text-align: center; padding: 20px; background: #121A25; margin: 0; color: #00E5FF; }
-        img { border: 4px solid #00E5FF; border-radius: 12px; box-shadow: 0 0 20px rgba(0,229,255,0.4); max-width: 90%; height: auto; }
+        input { padding: 12px; margin: 8px; border-radius: 8px; border: 1px solid #00E5FF; background: #1a2633; color: white; width: 80%; max-width: 300px; box-sizing: border-box; }
+        button { padding: 12px 20px; background: #00E5FF; color: #121A25; border: none; border-radius: 8px; font-weight: bold; cursor: pointer; width: 80%; max-width: 300px; margin-top: 10px; }
+        img { border: 4px solid #00E5FF; border-radius: 12px; box-shadow: 0 0 20px rgba(0,229,255,0.4); max-width: 90%; height: auto; margin-top: 20px; }
         .spinner { border: 4px solid rgba(0,229,255,0.3); border-top: 4px solid #00E5FF; border-radius: 50%; width: 40px; height: 40px; animation: spin 1s linear infinite; margin: 20px auto; }
         @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
-        .error { color: #FF747B; }
+        .error { color: #FF747B; } .hidden { display: none !important; }
+        .card { background: #1a2633; padding: 30px; border-radius: 16px; display: inline-block; width: 90%; max-width: 400px; margin-top: 20px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
       </style>
     </head>
     <body>
-      <h2 style="letter-spacing:2px; font-size: 18px;">SCAN_TO_LINK</h2>
-      <div id="content"><div class="spinner"></div><p>جاري التهيئة...</p></div>
+      <h2 style="letter-spacing:2px; font-size: 18px;">NOVENT AETHER</h2>
+      
+      <div id="login-section" class="card hidden">
+        <h3>تسجيل الدخول للربط</h3>
+        <p style="color:#82938F; font-size:14px;">أدخل بيانات حسابك لعرض الباركود</p>
+        <input type="text" id="phone" placeholder="رقم الهاتف" />
+        <input type="password" id="password" placeholder="كلمة المرور" />
+        <button onclick="login()">دخول وعرض الباركود</button>
+        <p id="login-error" class="error" style="font-size:13px; margin-top:15px;"></p>
+      </div>
+
+      <div id="qr-section" class="hidden">
+        <div id="content"><div class="spinner"></div><p>جاري التهيئة...</p></div>
+      </div>
+
       <script>
-        const token = new URLSearchParams(location.search).get('token');
-        async function check() {
-          if (!token) { document.getElementById('content').innerHTML = '<h2 class="error">توكن مفقود</h2>'; return; }
+        let token = new URLSearchParams(location.search).get('token');
+        let interval = null;
+
+        function showLogin() {
+          document.getElementById('login-section').classList.remove('hidden');
+          document.getElementById('qr-section').classList.add('hidden');
+        }
+
+        function showQR() {
+          document.getElementById('login-section').classList.add('hidden');
+          document.getElementById('qr-section').classList.remove('hidden');
+          checkStatus();
+          if (interval) clearInterval(interval);
+          interval = setInterval(checkStatus, 3000);
+        }
+
+        async function login() {
+          const phone = document.getElementById('phone').value;
+          const password = document.getElementById('password').value;
+          const err = document.getElementById('login-error');
+          err.textContent = '';
+
+          try {
+            const res = await fetch('/api/auth/login', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ phone, password })
+            });
+            const data = await res.json();
+            if (res.ok && data.token) {
+              token = data.token;
+              localStorage.setItem('novent_token', token);
+              history.replaceState(null, '', '?token=' + token);
+              showQR();
+            } else {
+              err.textContent = data.message || 'خطأ في الدخول';
+            }
+          } catch (e) { err.textContent = 'خطأ في الاتصال بالسيرفر'; }
+        }
+
+        async function checkStatus() {
+          if (!token) return;
           try {
             const res = await fetch('/api/qr/status?token=' + token);
             const data = await res.json();
             const el = document.getElementById('content');
-            if (data.status === 'connected') el.innerHTML = '<h2>✅ متصل بنجاح</h2>';
-            else if (data.qr) el.innerHTML = '<img src="' + data.qr + '" />';
-            else if (data.error) el.innerHTML = '<h2 class="error">❌ خطأ: ' + data.error + '</h2>';
-            else el.innerHTML = '<div class="spinner"></div><p>انتظر يتم توليد الباركود...</p>';
-          } catch (e) { document.getElementById('content').innerHTML = '<p class="error">خطأ في الاتصال بالسيرفر...</p>'; }
+            
+            if (data.status === 'connected') {
+              el.innerHTML = '<h2>✅ متصل بنجاح</h2>';
+              if (interval) clearInterval(interval);
+            } else if (data.qr) {
+              el.innerHTML = '<img src="' + data.qr + '" />';
+            } else if (data.error) {
+              el.innerHTML = '<h2 class="error" style="font-size:14px;">❌ ' + data.error + '</h2>';
+            } else {
+              el.innerHTML = '<div class="spinner"></div><p>انتظر يتم توليد الباركود...</p>';
+            }
+          } catch (e) { document.getElementById('content').innerHTML = '<p class="error">خطأ في الاتصال...</p>'; }
         }
-        check();
-        setInterval(check, 3000);
+
+        if (!token) {
+          const saved = localStorage.getItem('novent_token');
+          if (saved) {
+            token = saved; history.replaceState(null, '', '?token=' + token); showQR();
+          } else {
+            showLogin();
+          }
+        } else {
+          showQR();
+        }
       </script>
     </body>
     </html>
@@ -448,8 +448,7 @@ app.post('/api/admin/login', loginLimiter, (req, res) => {
 
 app.get('/api/admin/stats', isAdmin, async (req, res) => {
   try {
-    const now = new Date();
-    const soon = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+    const now = new Date(); const soon = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
     const [totalUsers, activeUsers, expired, soonCount] = await Promise.all([
       User.countDocuments({ role: 'user' }),
       User.countDocuments({ role: 'user', subscriptionEndDate: { $gt: now } }),
@@ -467,39 +466,26 @@ app.get('/api/admin/users', isAdmin, async (req, res) => {
 
 app.post('/api/admin/renew', isAdmin, async (req, res) => {
   try {
-    const { phone, days } = req.body;
-    const n = parseInt(days, 10);
+    const { phone, days } = req.body; const n = parseInt(days, 10);
     if (!phone || !n || n < 1) return res.status(400).json({ message: 'بيانات غير صالحة' });
     const user = await User.findOne({ phone });
     if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
     
     const base = user.subscriptionEndDate && user.subscriptionEndDate > new Date() ? new Date(user.subscriptionEndDate) : new Date();
-    base.setDate(base.getDate() + n);
-    user.subscriptionEndDate = base;
-    await user.save();
+    base.setDate(base.getDate() + n); user.subscriptionEndDate = base; await user.save();
 
     let notificationSent = false;
     const s = getUserSession(String(user._id));
     
     if (s.sock && s.status === 'connected') {
-      // إصلاح رقم الهاتف (إزالة الصفر وإضافة مفتاح الدولة إذا لزم)
-      let cleanPhone = user.phone.replace(/\D/g, ''); 
+      let cleanPhone = user.phone.replace(/\\D/g, ''); 
       if (cleanPhone.startsWith('0')) cleanPhone = '966' + cleanPhone.substring(1);
-
       try {
-        await s.sock.sendMessage(`${cleanPhone}@s.whatsapp.net`, {
-          text: `🎉 *تم تجديد اشتراكك*\n\nتمت إضافة *${n}* يوماً.\nتاريخ الانتهاء الجديد: *${formatDate(base)}*`,
-        });
+        await s.sock.sendMessage(cleanPhone + '@s.whatsapp.net', { text: '🎉 *تم تجديد اشتراكك*\\n\\nتمت إضافة *' + n + '* يوماً.\\nتاريخ الانتهاء الجديد: *' + formatDate(base) + '*' });
         notificationSent = true;
-      } catch (e) { console.error('Failed to send renewal message:', e.message); }
+      } catch (e) {}
     }
-
-    res.json({ 
-      success: true, 
-      message: notificationSent ? `تم التجديد وإرسال الإشعار للمستخدم.` : `تم التجديد، لكن الإشعار لم يُرسل (المستخدم غير متصل بالواتساب حالياً).`, 
-      newDate: base,
-      notificationSent
-    });
+    res.json({ success: true, message: notificationSent ? 'تم التجديد وإرسال الإشعار.' : 'تم التجديد، لكن الإشعار لم يُرسل (المستخدم غير متصل حالياً).', newDate: base });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -509,17 +495,13 @@ app.post('/api/admin/reset-password', isAdmin, async (req, res) => {
     if (!phone || !newPassword || newPassword.length < 6) return res.status(400).json({ message: 'كلمة المرور 6 أحرف على الأقل' });
     const user = await User.findOne({ phone });
     if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
-    user.password = await bcrypt.hash(newPassword, 10);
-    await user.save();
+    user.password = await bcrypt.hash(newPassword, 10); await user.save();
     res.json({ success: true, message: 'تم تحديث كلمة المرور' });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.get('/api/health', (req, res) => {
-  res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1, sessions: userSessions.size });
-});
+app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
 
-// ============ START ============
 app.listen(PORT, () => {
-  console.log(`🚀 NOVENT V24 on :${PORT}`);
+  console.log('🚀 NOVENT V24 on :' + PORT);
 });
