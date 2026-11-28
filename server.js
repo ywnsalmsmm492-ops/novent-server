@@ -1,5 +1,6 @@
 // ============================================================
-// NOVENT Server V10 — Multi-Tenant SaaS (Per-User WhatsApp)
+// NOVENT Server V10 Final — Multi-Tenant SaaS (Per-User WhatsApp)
+// + Browser-friendly /qr (token | phone+password)
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -25,6 +26,7 @@ const { Boom } = require('@hapi/boom');
 const app = express();
 app.use(cors());
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 
 const PORT = process.env.PORT || 3000;
 const MEDIA_DIR = process.env.MEDIA_DIR || path.join(__dirname, 'novent_media');
@@ -349,7 +351,6 @@ async function connectUserWhatsApp(userId) {
         session.isConnecting = false;
         if (code === DisconnectReason.loggedOut) {
           session.status = 'needs_reauth';
-          // credentials revoked — clear session
           Session.deleteMany({ _id: { $regex: `^u:${userId}:` } }).catch(() => {});
           User.findByIdAndUpdate(userId, { linkedPhone: null }).catch(() => {});
         } else {
@@ -368,7 +369,6 @@ async function connectUserWhatsApp(userId) {
       for (const msg of messages) {
         if (!msg.message) continue;
 
-        // Protocol messages (edit/delete from upsert)
         if (msg.message.protocolMessage) {
           const p = msg.message.protocolMessage;
           const remoteJid = p.key?.remoteJid || msg.key.remoteJid;
@@ -393,7 +393,6 @@ async function connectUserWhatsApp(userId) {
           continue;
         }
 
-        // Direct editedMessage form
         if (msg.message.editedMessage) {
           const remoteJid = msg.key.remoteJid;
           const originalId = msg.key.id;
@@ -405,10 +404,8 @@ async function connectUserWhatsApp(userId) {
           continue;
         }
 
-        // Ignore outgoing regular messages (bot's own)
         if (msg.key.fromMe) continue;
 
-        // Normal incoming messages
         const text = extractText(msg.message);
         const isImage = !!msg.message.imageMessage;
         const isVideo = !!msg.message.videoMessage;
@@ -460,7 +457,6 @@ async function connectUserWhatsApp(userId) {
       }
     });
 
-    // ----- Updates (edit/delete via update event) -----
     sock.ev.on('messages.update', async (updates) => {
       for (const { key, update: upd } of updates) {
         if (!key || !upd) continue;
@@ -683,7 +679,6 @@ app.post('/api/admin/renew', isAdmin, async (req, res) => {
   user.subscriptionEndDate = currentEndDate;
   await user.save();
 
-  // Optional notification via the user's own connected WhatsApp
   const session = userSessions.get(String(user._id));
   if (session?.status === 'connected' && session.sock) {
     session.sock.sendMessage(`${phone}@s.whatsapp.net`, {
@@ -753,7 +748,6 @@ app.get('/health', (req, res) => {
 // ==========================================
 // 12. Periodic Jobs
 // ==========================================
-// Subscription reminders (every 12h)
 setInterval(async () => {
   try {
     const threeDaysFromNow = new Date();
@@ -773,7 +767,6 @@ setInterval(async () => {
   } catch {}
 }, 12 * 60 * 60 * 1000);
 
-// Media cleanup (every 6h, drop files older than 48h)
 setInterval(() => {
   try {
     const files = fs.readdirSync(MEDIA_DIR);
@@ -788,11 +781,96 @@ setInterval(() => {
 }, 6 * 60 * 60 * 1000);
 
 // ==========================================
-// 13. Server Start
+// 13. Browser-friendly /qr
+// ==========================================
+async function resolveUserIdFromRequest(req) {
+  // 1) Authorization header
+  const h = req.headers.authorization;
+  if (h && h.startsWith('Bearer ')) {
+    try {
+      const d = jwt.verify(h.split(' ')[1], JWT_SECRET);
+      if (d.id) return d.id;
+    } catch {}
+  }
+  // 2) ?token=...
+  if (req.query.token) {
+    try {
+      const d = jwt.verify(req.query.token, JWT_SECRET);
+      if (d.id) return d.id;
+    } catch {}
+  }
+  // 3) ?phone=...&password=...
+  if (req.query.phone && req.query.password) {
+    const user = await User.findOne({ phone: req.query.phone });
+    if (user) {
+      const ok = await bcrypt.compare(req.query.password, user.password);
+      if (ok) return String(user._id);
+    }
+  }
+  return null;
+}
+
+app.get('/qr', async (req, res) => {
+  try {
+    const userId = await resolveUserIdFromRequest(req);
+    if (!userId) {
+      return res.status(401).send(`
+        <html dir="rtl"><head><meta charset="utf-8"><title>NOVENT QR</title></head>
+        <body style="font-family:sans-serif;background:#121A25;color:#00E5FF;text-align:center;padding:40px">
+          <h2>🔒 مطلوب توكن</h2>
+          <p style="color:#8892B0">لا يمكن عرض QR بدون مصادقة.</p>
+          <p>افتح أحد الروابط التالية:</p>
+          <code style="display:block;background:#1a2536;padding:10px;border-radius:8px;margin:10px auto;max-width:600px;word-break:break-all">
+            /qr?token=YOUR_JWT_TOKEN
+          </code>
+          <code style="display:block;background:#1a2536;padding:10px;border-radius:8px;margin:10px auto;max-width:600px">
+            /qr?phone=010XXXXXXXX&amp;password=YOUR_PASSWORD
+          </code>
+        </body></html>
+      `);
+    }
+
+    const session = getUserSession(userId);
+
+    if (session.status === 'connected') {
+      return res.send(`<html dir="rtl"><head><meta charset="utf-8"></head>
+        <body style="text-align:center;padding:40px;background:#121A25;color:#00E5FF;font-family:sans-serif">
+          <h2>✅ متصل</h2>
+          <p style="color:#8892B0">الرقم المرتبط: ${session.linkedPhone || '—'}</p>
+        </body></html>`);
+    }
+
+    if (!session.qr) {
+      if (session.status !== 'connecting' && session.status !== 'awaiting_scan') {
+        connectUserWhatsApp(userId).catch(console.error);
+      }
+      return res.send(`<html dir="rtl"><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"></head>
+        <body style="text-align:center;padding:40px;background:#121A25;color:#00E5FF;font-family:sans-serif">
+          <h2>⏳ جاري تهيئة الواتساب...</h2>
+          <p style="color:#8892B0">ستتم إعادة المحاولة تلقائياً كل ثانيتين.</p>
+        </body></html>`);
+    }
+
+    const qrImage = await QRCode.toDataURL(session.qr, { width: 320, margin: 2 });
+    res.send(`
+      <html dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+      <body style="font-family:sans-serif;text-align:center;padding:10px;background:#121A25;margin:0;color:#00E5FF">
+        <h2 style="letter-spacing:2px;font-size:16px;">SCAN_TO_LINK</h2>
+        <img src="${qrImage}" style="border:4px solid #00E5FF;border-radius:12px;box-shadow:0 0 20px rgba(0,229,255,0.4);max-width:90%" />
+        <p style="color:#8892B0;font-size:10px;margin-top:10px;letter-spacing:1px;">AUTO_REFRESH_IN_15S</p>
+        <script>setTimeout(()=>location.reload(),15000)</script>
+      </body></html>
+    `);
+  } catch (e) {
+    res.status(500).send(`<pre style="color:red;background:#111;padding:20px">${e.message}</pre>`);
+  }
+});
+
+// ==========================================
+// 14. Server Start
 // ==========================================
 app.listen(PORT, async () => {
   console.log(`🚀 NOVENT SaaS Server (multi-tenant) listening on port ${PORT}`);
-  // Auto-reconnect all users who had a session stored
   try {
     const ids = await Session.distinct('_id', { _id: /^u:[^:]+:creds$/ });
     const userIds = ids.map(id => id.match(/^u:([^:]+):creds$/)?.[1]).filter(Boolean);
