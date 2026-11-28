@@ -1,7 +1,6 @@
 // ============================================================
-// NOVENT Server V9 — Ultimate SaaS + WhatsApp + Admin Dashboard
+// NOVENT Server V10 — Multi-Tenant SaaS (Per-User WhatsApp)
 // ============================================================
-
 const express = require('express');
 const cors = require('cors');
 const mongoose = require('mongoose');
@@ -30,29 +29,29 @@ app.use(express.json());
 const PORT = process.env.PORT || 3000;
 const MEDIA_DIR = process.env.MEDIA_DIR || path.join(__dirname, 'novent_media');
 
-// 🛡️ محرك اتصال ذكي وقاعدة بيانات
+// ----- Mongo URI sanitize -----
 let MONGO_URI = process.env.MONGO_URI ? process.env.MONGO_URI.trim() : '';
 MONGO_URI = MONGO_URI.replace(/^["']|["']$/g, '');
 if (MONGO_URI && MONGO_URI.includes('://') && MONGO_URI.includes('@')) {
-    try {
-        const [protocol, rest] = MONGO_URI.split('://');
-        const [credentials, host] = rest.split('@');
-        if (credentials.includes(':')) {
-            const [user, ...passParts] = credentials.split(':');
-            const pass = passParts.join(':');
-            MONGO_URI = `${protocol}://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}`;
-        }
-    } catch (e) {}
+  try {
+    const [protocol, rest] = MONGO_URI.split('://');
+    const [credentials, host] = rest.split('@');
+    if (credentials.includes(':')) {
+      const [user, ...passParts] = credentials.split(':');
+      const pass = passParts.join(':');
+      MONGO_URI = `${protocol}://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}`;
+    }
+  } catch (e) {}
 }
 if (MONGO_URI && MONGO_URI.startsWith('mongodb') && !MONGO_URI.includes('authSource=')) {
-    MONGO_URI += (MONGO_URI.includes('?') ? '&' : '?') + 'authSource=admin';
+  MONGO_URI += (MONGO_URI.includes('?') ? '&' : '?') + 'authSource=admin';
 }
 const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_novent_key_2050';
 
 if (!fs.existsSync(MEDIA_DIR)) fs.mkdirSync(MEDIA_DIR, { recursive: true });
 
 // ==========================================
-// 1. قاعدة البيانات والنماذج
+// 1. Database & Models
 // ==========================================
 mongoose.connect(MONGO_URI)
   .then(() => console.log('✅ MongoDB Connected Successfully!'))
@@ -69,29 +68,28 @@ const userSchema = new mongoose.Schema({
 });
 const User = mongoose.model('User', userSchema);
 
-// 🛡️ نموذج لحفظ جلسة الواتساب في قاعدة البيانات (لحل مشكلة إعادة الربط)
 const sessionSchema = new mongoose.Schema({
   _id: { type: String, required: true },
   data: { type: mongoose.Schema.Types.Mixed, required: true }
 });
 const Session = mongoose.model('Session', sessionSchema);
 
-async function useMongoAuthState() {
+// ==========================================
+// 2. Per-User Auth State (Mongo-backed)
+// ==========================================
+async function useMongoAuthState(userId) {
+  const ns = `u:${userId}:`;
   const writeData = async (data, id) => {
     const json = JSON.stringify(data, BufferJSON.replacer);
-    await Session.findByIdAndUpdate(id, { data: JSON.parse(json) }, { upsert: true });
+    await Session.findByIdAndUpdate(ns + id, { data: JSON.parse(json) }, { upsert: true });
   };
   const readData = async (id) => {
     try {
-      const session = await Session.findById(id);
-      if (!session || !session.data) return null;
-      return JSON.parse(JSON.stringify(session.data), BufferJSON.reviver);
-    } catch (error) {
-      return null;
-    }
+      const s = await Session.findById(ns + id);
+      return s?.data ? JSON.parse(JSON.stringify(s.data), BufferJSON.reviver) : null;
+    } catch { return null; }
   };
-  const removeData = async (id) => { await Session.findByIdAndDelete(id); };
-
+  const removeData = async (id) => { await Session.findByIdAndDelete(ns + id); };
   const creds = (await readData('creds')) || initAuthCreds();
 
   return {
@@ -101,22 +99,18 @@ async function useMongoAuthState() {
         get: async (type, ids) => {
           const data = {};
           await Promise.all(ids.map(async id => {
-            let value = await readData(`${type}-${id}`);
-            if (type === 'app-state-sync-key' && value) {
-              value = proto.Message.AppStateSyncKeyData.fromObject(value);
-            }
-            data[id] = value;
+            let v = await readData(`${type}-${id}`);
+            if (type === 'app-state-sync-key' && v) v = proto.Message.AppStateSyncKeyData.fromObject(v);
+            data[id] = v;
           }));
           return data;
         },
         set: async (data) => {
           const tasks = [];
-          for (const category in data) {
-            for (const id in data[category]) {
-              const value = data[category][id];
-              const key = `${category}-${id}`;
-              tasks.push(value ? writeData(value, key) : removeData(key));
-            }
+          for (const cat in data) for (const id in data[cat]) {
+            const v = data[cat][id];
+            const k = `${cat}-${id}`;
+            tasks.push(v ? writeData(v, k) : removeData(k));
           }
           await Promise.all(tasks);
         }
@@ -127,7 +121,382 @@ async function useMongoAuthState() {
 }
 
 // ==========================================
-// 2. مسارات المصادقة للتطبيق (Auth)
+// 3. Per-User Session Class
+// ==========================================
+class UserSession {
+  constructor(userId) {
+    this.userId = userId;
+    this.sock = null;
+    this.qr = null;
+    this.status = 'disconnected';
+    this.linkedPhone = null;
+    this.alerts = [];
+    this.messageStore = new Map();
+    this.replyCooldown = new Map();
+    this.processedEvents = new Set();
+    this.reconnectAttempts = 0;
+    this.isConnecting = false;
+    this.reconnectTimer = null;
+  }
+  addAlert(alert) {
+    this.alerts.unshift(alert);
+    if (this.alerts.length > 100) this.alerts.pop();
+  }
+  canReply(key, ttl = 3000) {
+    const now = Date.now();
+    const last = this.replyCooldown.get(key) || 0;
+    if (now - last < ttl) return false;
+    this.replyCooldown.set(key, now);
+    if (this.replyCooldown.size > 5000) {
+      for (const [k, v] of this.replyCooldown) if (now - v > 60000) this.replyCooldown.delete(k);
+    }
+    return true;
+  }
+  markProcessed(key) {
+    if (this.processedEvents.has(key)) return false;
+    this.processedEvents.add(key);
+    if (this.processedEvents.size > 10000) this.processedEvents.clear();
+    return true;
+  }
+}
+
+const userSessions = new Map();
+function getUserSession(userId) {
+  let s = userSessions.get(userId);
+  if (!s) { s = new UserSession(userId); userSessions.set(userId, s); }
+  return s;
+}
+
+// ==========================================
+// 4. Helpers
+// ==========================================
+function storeKey(remoteJid, id) { return `${remoteJid}:${id}`; }
+function extractText(message) {
+  if (!message) return null;
+  return message.conversation || message.extendedTextMessage?.text || message.imageMessage?.caption || message.videoMessage?.caption || message.documentMessage?.caption || null;
+}
+function getSenderInfo(msg) {
+  const remoteJid = msg.key.remoteJid || '';
+  const isGroup = remoteJid.endsWith('@g.us');
+  const senderJid = isGroup ? msg.key.participant : remoteJid;
+  const phone = (senderJid || '').split('@')[0].split(':')[0] || 'unknown';
+  const name = msg.pushName || (isGroup ? `عضو (${phone})` : phone);
+  return { jid: senderJid, phone, name, isGroup, remoteJid };
+}
+function formatDate(date) { return date.toISOString().split('T')[0]; }
+function formatTime(date) { return date.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', hour12: true }); }
+function extractEditText(upd) {
+  if (upd.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
+    return extractText(upd.message.protocolMessage.editedMessage);
+  }
+  if (upd.message?.editedMessage) {
+    return extractText(upd.message.editedMessage.message) || extractText(upd.message.editedMessage);
+  }
+  return null;
+}
+function pickSenderJid(session, stored, key, hint) {
+  const isGroup = (key?.remoteJid || '').endsWith('@g.us');
+  if (stored?.senderJid) return stored.senderJid;
+  if (key?.fromMe && session.sock?.user?.id) return session.sock.user.id;
+  if (hint) return hint;
+  return isGroup ? key?.participant : key?.remoteJid;
+}
+
+// ==========================================
+// 5. Edit / Revoke Handlers
+// ==========================================
+async function handleEdit(session, { remoteJid, originalId, key, newText, stored, hint }) {
+  const sock = session.sock;
+  const senderJid = pickSenderJid(session, stored, key, hint);
+  const senderPhone = (senderJid || '').split('@')[0].split(':')[0] || 'غير معروف';
+  const senderName = stored?.senderName || senderPhone;
+  const oldText = stored?.text || '(الرسالة الأصلية غير متوفرة)';
+  const now = new Date();
+
+  session.addAlert({
+    id: `${originalId}_edit_${Date.now()}`,
+    type: 'EDITED',
+    sender: `${senderName} • ${senderPhone}`,
+    messageText: `من: ${oldText}\nإلى: ${newText}`,
+    timeText: formatTime(now),
+    remoteJid,
+    timestamp: Date.now(),
+  });
+
+  if (session.status === 'connected' && sock?.sendMessage &&
+      session.canReply(`edit:${remoteJid}:${originalId}`)) {
+    try {
+      const replyText =
+        `🚫 *تم تعديل رسالة من المحادثة*\n\n` +
+        `📱 *المرسل:* ${senderPhone}\n` +
+        `👤 *الاسم:* ${senderName}\n` +
+        `✉ *قبل التعديل:* ${oldText}\n` +
+        `📝 *بعد التعديل:* ${newText}\n` +
+        `🕒 *التاريخ:* ${formatDate(now)} — *الساعة:* ${formatTime(now)}\n\n` +
+        `⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
+      await sock.sendMessage(remoteJid, {
+        text: replyText,
+        mentions: senderJid ? [senderJid] : [],
+      });
+    } catch (e) { console.error(`[${session.userId}] Edit reply failed:`, e.message); }
+  }
+
+  if (stored) { stored.text = newText; session.messageStore.set(storeKey(remoteJid, originalId), stored); }
+}
+
+async function handleRevoke(session, { remoteJid, originalId, key, stored, hint }) {
+  const sock = session.sock;
+  const senderJid = pickSenderJid(session, stored, key, hint);
+  const senderPhone = (senderJid || '').split('@')[0].split(':')[0] || 'غير معروف';
+  const senderName = stored?.senderName || senderPhone;
+  const now = new Date();
+
+  let mediaLabel = stored?.text || '(النص الأصلي غير متوفر)';
+  if (stored?.mediaType === 'image') mediaLabel = '📷 صورة (مرفقة بالأسفل)';
+  else if (stored?.mediaType === 'video') mediaLabel = '🎥 فيديو (مرفق بالأسفل)';
+  else if (stored?.mediaType === 'audio') mediaLabel = '🎙️ رسالة صوتية (مرفقة بالأسفل)';
+  else if (stored?.mediaType === 'document') mediaLabel = '📁 ملف (مرفق بالأسفل)';
+  else if (stored?.mediaType === 'sticker') mediaLabel = '🖼️ ملصق';
+
+  session.addAlert({
+    id: originalId,
+    type: 'DELETED',
+    sender: `${senderName} • ${senderPhone}`,
+    messageText: stored?.text || mediaLabel,
+    timeText: formatTime(now),
+    remoteJid,
+    timestamp: Date.now(),
+  });
+
+  if (session.status === 'connected' && sock?.sendMessage &&
+      session.canReply(`revoke:${remoteJid}:${originalId}`)) {
+    try {
+      const replyText =
+        `❌ *تم حذف رسالة من المحادثة*\n\n` +
+        `📱 *المرسل:* ${senderPhone}\n` +
+        `👤 *الاسم:* ${senderName}\n` +
+        `✉ *الرسالة قبل الحذف:* ${mediaLabel}\n` +
+        `🕒 *التاريخ:* ${formatDate(now)} — *الساعة:* ${formatTime(now)}\n\n` +
+        `⚠ *يرجى عدم حذف أي رسالة*`;
+
+      if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) {
+        if (stored.mediaType === 'image') {
+          await sock.sendMessage(remoteJid, { image: { url: stored.mediaPath }, caption: replyText, mentions: senderJid ? [senderJid] : [] });
+        } else if (stored.mediaType === 'video') {
+          await sock.sendMessage(remoteJid, { video: { url: stored.mediaPath }, caption: replyText, mentions: senderJid ? [senderJid] : [] });
+        } else if (stored.mediaType === 'audio') {
+          await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
+          await sock.sendMessage(remoteJid, { audio: { url: stored.mediaPath }, mimetype: 'audio/ogg; codecs=opus', ptt: true });
+        } else {
+          await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
+        }
+      } else {
+        await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
+      }
+    } catch (e) { console.error(`[${session.userId}] Revoke reply failed:`, e.message); }
+  }
+
+  if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) { try { fs.unlinkSync(stored.mediaPath); } catch {} }
+  session.messageStore.delete(storeKey(remoteJid, originalId));
+}
+
+// ==========================================
+// 6. Per-User WhatsApp Connection
+// ==========================================
+async function connectUserWhatsApp(userId) {
+  const session = getUserSession(userId);
+  if (session.isConnecting) return;
+  if (session.status === 'connected') return;
+  if (session.reconnectTimer) { clearTimeout(session.reconnectTimer); session.reconnectTimer = null; }
+  session.isConnecting = true;
+  session.status = 'connecting';
+
+  try {
+    const { state, saveCreds } = await useMongoAuthState(userId);
+    let version = [2, 3000, 1015901307];
+    try { version = (await fetchLatestBaileysVersion()).version; } catch {}
+
+    const sock = makeWASocket({
+      version,
+      auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
+      printQRInTerminal: false,
+      logger: pino({ level: 'silent' }),
+      browser: ['NOVENT', 'Chrome', '1.0.0'],
+      generateHighQualityLinkPreview: false,
+      syncFullHistory: false,
+    });
+    session.sock = sock;
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', (update) => {
+      const { connection, lastDisconnect, qr } = update;
+      if (qr) { session.qr = qr; session.status = 'awaiting_scan'; session.linkedPhone = null; }
+      if (connection === 'open') {
+        session.status = 'connected';
+        session.qr = null;
+        session.reconnectAttempts = 0;
+        session.isConnecting = false;
+        session.linkedPhone = (sock.user?.id || '').split(':')[0].split('@')[0] || null;
+        console.log(`✅ [${userId}] WhatsApp connected: ${session.linkedPhone}`);
+        User.findByIdAndUpdate(userId, { linkedPhone: session.linkedPhone }).catch(() => {});
+      }
+      if (connection === 'close') {
+        const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
+        session.qr = null;
+        session.linkedPhone = null;
+        session.sock = null;
+        session.isConnecting = false;
+        if (code === DisconnectReason.loggedOut) {
+          session.status = 'needs_reauth';
+          // credentials revoked — clear session
+          Session.deleteMany({ _id: { $regex: `^u:${userId}:` } }).catch(() => {});
+          User.findByIdAndUpdate(userId, { linkedPhone: null }).catch(() => {});
+        } else {
+          session.status = 'disconnected';
+          const delay = Math.min(3000 * Math.pow(1.5, session.reconnectAttempts++), 30000);
+          session.reconnectTimer = setTimeout(() => {
+            connectUserWhatsApp(userId).catch(console.error);
+          }, delay);
+        }
+      }
+    });
+
+    // ----- Incoming messages -----
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify' && type !== 'append') return;
+      for (const msg of messages) {
+        if (!msg.message) continue;
+
+        // Protocol messages (edit/delete from upsert)
+        if (msg.message.protocolMessage) {
+          const p = msg.message.protocolMessage;
+          const remoteJid = p.key?.remoteJid || msg.key.remoteJid;
+          const originalId = p.key?.id;
+          if (!originalId) continue;
+          const stored = session.messageStore.get(storeKey(remoteJid, originalId));
+          const hint = msg.key.participant || msg.key.remoteJid;
+
+          if (p.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
+            const newText = extractText(p.editedMessage);
+            if (newText && session.markProcessed(`edit:${remoteJid}:${originalId}:${newText.slice(0, 20)}`)) {
+              await handleEdit(session, { remoteJid, originalId, key: msg.key, newText, stored, hint });
+            }
+            continue;
+          }
+          if (p.type === proto.Message.ProtocolMessage.Type.REVOKE) {
+            if (session.markProcessed(`revoke:${remoteJid}:${originalId}`)) {
+              await handleRevoke(session, { remoteJid, originalId, key: msg.key, stored, hint });
+            }
+            continue;
+          }
+          continue;
+        }
+
+        // Direct editedMessage form
+        if (msg.message.editedMessage) {
+          const remoteJid = msg.key.remoteJid;
+          const originalId = msg.key.id;
+          const stored = session.messageStore.get(storeKey(remoteJid, originalId));
+          const newText = extractText(msg.message.editedMessage.message) || extractText(msg.message.editedMessage);
+          if (newText && session.markProcessed(`edit:${remoteJid}:${originalId}:${newText.slice(0, 20)}`)) {
+            await handleEdit(session, { remoteJid, originalId, key: msg.key, newText, stored, hint: msg.key.participant });
+          }
+          continue;
+        }
+
+        // Ignore outgoing regular messages (bot's own)
+        if (msg.key.fromMe) continue;
+
+        // Normal incoming messages
+        const text = extractText(msg.message);
+        const isImage = !!msg.message.imageMessage;
+        const isVideo = !!msg.message.videoMessage;
+        const isAudio = !!msg.message.audioMessage;
+        const isDocument = !!msg.message.documentMessage;
+        const isSticker = !!msg.message.stickerMessage;
+        if (!text && !isImage && !isVideo && !isAudio && !isDocument && !isSticker) continue;
+
+        const { jid, phone, name, isGroup, remoteJid } = getSenderInfo(msg);
+        const timestamp = (msg.messageTimestamp || Date.now() / 1000) * 1000;
+        let mediaPath = null;
+        let mediaType = '';
+
+        if (isImage || isVideo || isAudio || isDocument || isSticker) {
+          try {
+            const buffer = await downloadMediaMessage(
+              msg, 'buffer', {},
+              { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
+            );
+            const mime = msg.message.imageMessage?.mimetype || msg.message.videoMessage?.mimetype ||
+                         msg.message.audioMessage?.mimetype || 'application/octet-stream';
+            let ext = '.bin';
+            if (mime.includes('jpeg')) ext = '.jpg';
+            else if (mime.includes('png')) ext = '.png';
+            else if (mime.includes('mp4')) ext = '.mp4';
+            else if (mime.includes('ogg')) ext = '.ogg';
+            else if (mime.includes('webp')) ext = '.webp';
+            mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`);
+            if (isImage) mediaType = 'image';
+            else if (isVideo) mediaType = 'video';
+            else if (isAudio) mediaType = 'audio';
+            else if (isDocument) mediaType = 'document';
+            else if (isSticker) mediaType = 'sticker';
+            fs.writeFileSync(mediaPath, buffer);
+          } catch {}
+        }
+
+        session.messageStore.set(storeKey(remoteJid, msg.key.id), {
+          text: text || (isImage ? 'صورة' : isVideo ? 'فيديو' : isAudio ? 'تسجيل صوتي' : 'ملف'),
+          mediaType, mediaPath, senderJid: jid, senderPhone: phone, senderName: name, isGroup, remoteJid, timestamp,
+        });
+
+        if (session.messageStore.size > 1000) {
+          const oldestKey = session.messageStore.keys().next().value;
+          const oldestData = session.messageStore.get(oldestKey);
+          if (oldestData?.mediaPath && fs.existsSync(oldestData.mediaPath)) { try { fs.unlinkSync(oldestData.mediaPath); } catch {} }
+          session.messageStore.delete(oldestKey);
+        }
+      }
+    });
+
+    // ----- Updates (edit/delete via update event) -----
+    sock.ev.on('messages.update', async (updates) => {
+      for (const { key, update: upd } of updates) {
+        if (!key || !upd) continue;
+        const remoteJid = upd.message?.protocolMessage?.key?.remoteJid || key.remoteJid;
+        const originalId = upd.message?.protocolMessage?.key?.id || key.id;
+        const stored = session.messageStore.get(storeKey(remoteJid, originalId));
+        const hint = key.participant || key.remoteJid;
+
+        const isRevoke = upd.messageStubType === proto.WebMessageInfo.StubType.REVOKE ||
+                         upd.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.REVOKE;
+        if (isRevoke) {
+          if (session.markProcessed(`revoke:${remoteJid}:${originalId}`)) {
+            await handleRevoke(session, { remoteJid, originalId, key, stored, hint });
+          }
+          continue;
+        }
+
+        const newText = extractEditText(upd);
+        if (newText) {
+          if (session.markProcessed(`edit:${remoteJid}:${originalId}:${newText.slice(0, 20)}`)) {
+            await handleEdit(session, { remoteJid, originalId, key, newText, stored, hint });
+          }
+        }
+      }
+    });
+
+  } catch (err) {
+    session.isConnecting = false;
+    session.status = 'disconnected';
+    console.error(`[${userId}] WhatsApp Connection Error:`, err.message);
+    session.reconnectTimer = setTimeout(() => connectUserWhatsApp(userId).catch(console.error), 5000);
+  }
+}
+
+// ==========================================
+// 7. Auth Routes
 // ==========================================
 app.post('/api/auth/register', async (req, res) => {
   try {
@@ -139,7 +508,7 @@ app.post('/api/auth/register', async (req, res) => {
     const hashedPassword = await bcrypt.hash(password, salt);
     const user = await User.create({ name, phone, password: hashedPassword, role: 'user' });
 
-    const token = jwt.sign({ id: user._id, role: user.role }, JWT_SECRET, { expiresIn: '30d' });
+    const token = jwt.sign({ id: String(user._id), role: user.role }, JWT_SECRET, { expiresIn: '30d' });
     res.status(201).json({ message: 'تم إنشاء الحساب بنجاح', token, user: { id: user._id, name: user.name, phone: user.phone, role: user.role } });
   } catch (err) {
     res.status(500).json({ message: 'حدث خطأ', error: err.message });
@@ -155,7 +524,7 @@ app.post('/api/auth/login', async (req, res) => {
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) return res.status(400).json({ message: 'رقم الهاتف أو كلمة المرور غير صحيحة' });
 
-    const token = jwt.sign({ id: user._id, role: user.role }, JWT_SECRET, { expiresIn: '30d' });
+    const token = jwt.sign({ id: String(user._id), role: user.role }, JWT_SECRET, { expiresIn: '30d' });
     res.status(200).json({ message: 'تم تسجيل الدخول بنجاح', token, user: { id: user._id, name: user.name, phone: user.phone, role: user.role, subscriptionEndDate: user.subscriptionEndDate } });
   } catch (err) {
     res.status(500).json({ message: 'حدث خطأ', error: err.message });
@@ -163,42 +532,125 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 // ==========================================
-// 3. الباب السري للمدير (Admin Login)
+// 8. Admin Auth & Middleware
 // ==========================================
 app.post('/api/admin/login', (req, res) => {
   const { username, password } = req.body;
   const ADMIN_USER = process.env.ADMIN_USER || 'admin';
   const ADMIN_PASS = process.env.ADMIN_PASS || 'admin123';
-
   if (username === ADMIN_USER && password === ADMIN_PASS) {
     const token = jwt.sign({ role: 'admin', username: ADMIN_USER }, JWT_SECRET, { expiresIn: '7d' });
     return res.json({ success: true, token });
-  } else {
-    return res.status(401).json({ message: 'اسم المستخدم أو كلمة المرور غير صحيحة' });
   }
+  return res.status(401).json({ message: 'اسم المستخدم أو كلمة المرور غير صحيحة' });
 });
 
 const isAdmin = (req, res, next) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ message: 'غير مصرح' });
-  const token = authHeader.split(' ')[1];
+  const h = req.headers.authorization;
+  if (!h || !h.startsWith('Bearer ')) return res.status(401).json({ message: 'غير مصرح' });
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
-    if (decoded.role !== 'admin') return res.status(403).json({ message: 'صلاحيات المدير مطلوبة' });
-    req.user = decoded;
-    next();
-  } catch (err) {
-    res.status(401).json({ message: 'توكن غير صالح' });
-  }
+    const d = jwt.verify(h.split(' ')[1], JWT_SECRET);
+    if (d.role !== 'admin') return res.status(403).json({ message: 'صلاحيات المدير مطلوبة' });
+    req.user = d; next();
+  } catch { res.status(401).json({ message: 'توكن غير صالح' }); }
+};
+
+const isUser = (req, res, next) => {
+  const h = req.headers.authorization;
+  if (!h || !h.startsWith('Bearer ')) return res.status(401).json({ message: 'غير مصرح' });
+  try {
+    const d = jwt.verify(h.split(' ')[1], JWT_SECRET);
+    if (!d.id || (d.role !== 'user' && d.role !== 'admin')) return res.status(403).json({ message: 'توكن غير صالح' });
+    req.user = d; next();
+  } catch { res.status(401).json({ message: 'توكن غير صالح' }); }
 };
 
 // ==========================================
-// 4. مسارات لوحة التحكم (Admin Routes)
+// 9. User Routes (Per-User WhatsApp)
+// ==========================================
+app.post('/api/user/connect', isUser, (req, res) => {
+  const userId = req.user.id;
+  const session = getUserSession(userId);
+  if (session.status === 'connected') return res.json({ success: true, status: 'connected', linkedPhone: session.linkedPhone });
+  connectUserWhatsApp(userId).catch(console.error);
+  res.json({ success: true, status: 'connecting' });
+});
+
+app.get('/api/user/status', isUser, (req, res) => {
+  const session = getUserSession(req.user.id);
+  res.json({
+    status: session.status,
+    linkedPhone: session.linkedPhone,
+    deletedCount: session.alerts.filter(a => a.type === 'DELETED').length,
+    editedCount: session.alerts.filter(a => a.type === 'EDITED').length,
+  });
+});
+
+app.get('/api/user/dashboard', isUser, (req, res) => {
+  const session = getUserSession(req.user.id);
+  res.json({
+    status: session.status,
+    linkedPhone: session.linkedPhone,
+    deletedCount: session.alerts.filter(a => a.type === 'DELETED').length,
+    editedCount: session.alerts.filter(a => a.type === 'EDITED').length,
+    alerts: session.alerts.slice(0, 50),
+  });
+});
+
+app.get('/api/user/qr', isUser, async (req, res) => {
+  const session = getUserSession(req.user.id);
+  if (session.status === 'connected') {
+    return res.send(`<html dir="rtl"><body style="text-align:center;padding:40px;background:#121A25;color:#00E5FF;font-family:sans-serif"><h2>✅ متصل</h2></body></html>`);
+  }
+  if (!session.qr) {
+    if (session.status !== 'connecting' && session.status !== 'awaiting_scan') {
+      connectUserWhatsApp(req.user.id).catch(console.error);
+    }
+    return res.send(`<html dir="rtl"><head><meta http-equiv="refresh" content="2"></head><body style="text-align:center;padding:40px;background:#121A25;color:#00E5FF;font-family:sans-serif"><h2>⏳ جاري تهيئة الواتساب...</h2></body></html>`);
+  }
+  const qrImage = await QRCode.toDataURL(session.qr, { width: 320, margin: 2 });
+  res.send(`
+    <html dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+    <body style="font-family:sans-serif;text-align:center;padding:10px;background:#121A25;margin:0;color:#00E5FF">
+      <h2 style="letter-spacing:2px;font-size:16px;">SCAN_TO_LINK</h2>
+      <img src="${qrImage}" style="border:4px solid #00E5FF;border-radius:12px;box-shadow:0 0 20px rgba(0,229,255,0.4);max-width:90%" />
+      <p style="color:#8892B0;font-size:10px;margin-top:10px;letter-spacing:1px;">AUTO_REFRESH_IN_15S</p>
+      <script>setTimeout(()=>location.reload(),15000)</script>
+    </body></html>
+  `);
+});
+
+app.post('/api/user/logout', isUser, async (req, res) => {
+  const userId = req.user.id;
+  const session = userSessions.get(userId);
+  if (!session) return res.json({ success: false, message: 'لا توجد جلسة' });
+  try {
+    if (session.reconnectTimer) { clearTimeout(session.reconnectTimer); session.reconnectTimer = null; }
+    if (session.sock && session.status === 'connected') { try { await session.sock.logout(); } catch {} }
+    await Session.deleteMany({ _id: { $regex: `^u:${userId}:` } });
+    session.sock = null;
+    session.status = 'disconnected';
+    session.qr = null;
+    session.linkedPhone = null;
+    session.alerts = [];
+    session.messageStore.clear();
+    session.replyCooldown.clear();
+    session.processedEvents.clear();
+    await User.findByIdAndUpdate(userId, { linkedPhone: null }).catch(() => {});
+    res.json({ success: true, message: 'تم فصل الجهاز' });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+// ==========================================
+// 10. Admin Routes
 // ==========================================
 app.get('/api/admin/stats', isAdmin, async (req, res) => {
   const totalUsers = await User.countDocuments();
   const activeUsers = await User.countDocuments({ subscriptionEndDate: { $gt: new Date() } });
-  res.json({ totalUsers, activeUsers });
+  const connectedSessions = [...userSessions.values()].filter(s => s.status === 'connected').length;
+  res.json({ totalUsers, activeUsers, connectedSessions });
 });
 
 app.get('/api/admin/users', isAdmin, async (req, res) => {
@@ -206,20 +658,37 @@ app.get('/api/admin/users', isAdmin, async (req, res) => {
   res.json(users);
 });
 
+app.get('/api/admin/sessions', isAdmin, (req, res) => {
+  const list = [];
+  for (const [userId, s] of userSessions) {
+    list.push({
+      userId,
+      status: s.status,
+      linkedPhone: s.linkedPhone,
+      alertsCount: s.alerts.length,
+      messageStoreSize: s.messageStore.size,
+    });
+  }
+  res.json(list);
+});
+
 app.post('/api/admin/renew', isAdmin, async (req, res) => {
   const { phone, days } = req.body;
   const user = await User.findOne({ phone });
   if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
 
-  const currentEndDate = user.subscriptionEndDate && user.subscriptionEndDate > new Date() 
+  const currentEndDate = user.subscriptionEndDate && user.subscriptionEndDate > new Date()
     ? new Date(user.subscriptionEndDate) : new Date();
   currentEndDate.setDate(currentEndDate.getDate() + parseInt(days));
   user.subscriptionEndDate = currentEndDate;
   await user.save();
 
-  if (sock && connectionStatus === 'connected') {
-    const jid = `${phone}@s.whatsapp.net`;
-    await sock.sendMessage(jid, { text: `✅ *تم تجديد اشتراكك بنجاح*\nشكراً لك! تم إضافة ${days} يوماً.\nتاريخ الانتهاء الجديد: ${currentEndDate.toISOString().split('T')[0]}` }).catch(()=>{});
+  // Optional notification via the user's own connected WhatsApp
+  const session = userSessions.get(String(user._id));
+  if (session?.status === 'connected' && session.sock) {
+    session.sock.sendMessage(`${phone}@s.whatsapp.net`, {
+      text: `✅ *تم تجديد اشتراكك بنجاح*\nشكراً لك! تم إضافة ${days} يوماً.\nتاريخ الانتهاء الجديد: ${formatDate(currentEndDate)}`,
+    }).catch(() => {});
   }
   res.json({ message: 'تم التجديد بنجاح', newDate: currentEndDate });
 });
@@ -235,326 +704,106 @@ app.post('/api/admin/reset-password', isAdmin, async (req, res) => {
   res.json({ message: 'تم تغيير كلمة المرور بنجاح' });
 });
 
-app.post('/api/admin/send-message', isAdmin, async (req, res) => {
-  const { phone, message } = req.body;
-  if (sock && connectionStatus === 'connected') {
-    try {
-      await sock.sendMessage(`${phone}@s.whatsapp.net`, { text: message });
-      res.json({ success: true, message: 'تم إرسال الرسالة' });
-    } catch (e) { res.status(500).json({ success: false, message: 'فشل الإرسال' }); }
-  } else {
-    res.status(400).json({ message: 'الواتساب غير متصل' });
-  }
-});
-
-// ==========================================
-// 5. كود الواتساب (Baileys)
-// ==========================================
-let sock = null;
-let latestQR = null;
-let connectionStatus = 'disconnected'; 
-let linkedPhone = null;
-let reconnectAttempts = 0;
-let isConnecting = false;
-
-const messageStore = new Map();     
-const alerts = [];                  
-const replyCooldown = new Map();    
-const MAX_ALERTS = 100;
-const MAX_MESSAGE_STORE = 1000;     
-const REPLY_COOLDOWN_MS = 8000;     
-
-function storeKey(remoteJid, id) { return `${remoteJid}:${id}`; }
-function extractText(message) {
-  if (!message) return null;
-  return message.conversation || message.extendedTextMessage?.text || message.imageMessage?.caption || message.videoMessage?.caption || message.documentMessage?.caption || null;
-}
-function getSenderInfo(msg) {
-  const remoteJid = msg.key.remoteJid || '';
-  const isGroup = remoteJid.endsWith('@g.us');
-  const senderJid = isGroup ? msg.key.participant : remoteJid;
-  const phone = (senderJid || '').split('@')[0].split(':')[0] || 'unknown';
-  const name = msg.pushName || (isGroup ? `عضو (${phone})` : phone);
-  return { jid: senderJid, phone, name, isGroup, remoteJid };
-}
-function addAlert(alert) { alerts.unshift(alert); if (alerts.length > MAX_ALERTS) alerts.pop(); }
-function canReply(remoteJid) {
-  const now = Date.now(); const last = replyCooldown.get(remoteJid) || 0;
-  if (now - last < REPLY_COOLDOWN_MS) return false;
-  replyCooldown.set(remoteJid, now); return true;
-}
-function formatDate(date) { return date.toISOString().split('T')[0]; }
-function formatTime(date) { return date.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', hour12: true }); }
-
-async function connectToWhatsApp() {
-  if (isConnecting) return;
-  isConnecting = true;
-
+app.post('/api/admin/logout-user', isAdmin, async (req, res) => {
+  const { userId } = req.body;
+  const session = userSessions.get(userId);
+  if (!session) return res.status(404).json({ message: 'الجلسة غير موجودة' });
   try {
-    // استخدام قاعدة البيانات لحفظ الجلسة بدلاً من الملفات
-    const { state, saveCreds } = await useMongoAuthState();
-    
-    let version = [2, 3000, 1015901307];
-    try { const res = await fetchLatestBaileysVersion(); version = res.version; } catch (e) {}
-
-    sock = makeWASocket({
-      version,
-      auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
-      printQRInTerminal: false,
-      logger: pino({ level: 'silent' }),
-      browser: ['NOVENT', 'Chrome', '1.0.0'],
-      generateHighQualityLinkPreview: false,
-      syncFullHistory: false,
-    });
-
-    sock.ev.on('creds.update', saveCreds);
-
-    sock.ev.on('connection.update', (update) => {
-      const { connection, lastDisconnect, qr } = update;
-      if (qr) { latestQR = qr; connectionStatus = 'awaiting_scan'; linkedPhone = null; console.log('🔄 تم توليد كود QR جديد'); }
-      if (connection === 'open') {
-        connectionStatus = 'connected'; latestQR = null; reconnectAttempts = 0;
-        linkedPhone = (sock.user?.id || '').split(':')[0].split('@')[0] || null;
-        console.log(`✅ WhatsApp connected: ${linkedPhone}`);
-      }
-      if (connection === 'close') {
-        const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
-        latestQR = null; linkedPhone = null;
-        if (statusCode === DisconnectReason.loggedOut) { connectionStatus = 'needs_reauth'; isConnecting = false; }
-        else {
-          connectionStatus = 'disconnected';
-          const delay = Math.min(3000 * Math.pow(1.5, reconnectAttempts++), 30000);
-          setTimeout(() => { isConnecting = false; connectToWhatsApp().catch(console.error); }, delay);
-        }
-      }
-    });
-
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify' && type !== 'append') return;
-      for (const msg of messages) {
-        if (msg.key.fromMe || !msg.message) continue;
-
-        // 🛠️ التقاط التعديلات والحذف التي تأتي عبر upsert
-        if (msg.message.protocolMessage) {
-          const protocolMsg = msg.message.protocolMessage;
-          const targetId = protocolMsg.key.id;
-          const targetJid = protocolMsg.key.remoteJid;
-          const stored = messageStore.get(storeKey(targetJid, targetId));
-
-          if (protocolMsg.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
-            const newText = extractText(protocolMsg.editedMessage);
-            if (newText) {
-              const senderName = stored?.senderName || msg.pushName || 'غير معروف';
-              const senderPhone = stored?.senderPhone || (targetJid || '').split('@')[0];
-              const senderJid = stored?.senderJid || targetJid;
-              const oldText = stored?.text || '(الرسالة الأصلية غير متوفرة)';
-              const now = new Date();
-
-              addAlert({ id: `${targetId}_edit_${Date.now()}`, type: 'EDITED', sender: `${senderName} • ${senderPhone}`, messageText: `من: ${oldText}\nإلى: ${newText}`, timeText: formatTime(now), remoteJid: targetJid, timestamp: Date.now() });
-
-              if (canReply(targetJid)) {
-                try {
-                  const replyText = `🚫 *تم تعديل رسالة من المحادثة*\n\n📱 *المرسل:* ${senderPhone}\n👤 *الاسم:* ${senderName}\n✉ *الرسالة قبل التعديل:* ${oldText}\n📝 *الرسالة الجديدة:* ${newText}\n🕒 *تاريخ الرسالة:* ${formatDate(now)} *الساعة:* ${formatTime(now)}\n\n⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
-                  await sock.sendMessage(targetJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
-                } catch (e) { console.log('Error replying to edit in upsert:', e.message); }
-              }
-              if (stored) { stored.text = newText; messageStore.set(storeKey(targetJid, targetId), stored); }
-            }
-            continue;
-          }
-
-          if (protocolMsg.type === proto.Message.ProtocolMessage.Type.REVOKE) {
-             const senderName = stored?.senderName || 'غير معروف';
-             const senderPhone = stored?.senderPhone || '';
-             const senderJid = stored?.senderJid;
-             const now = new Date();
-             let mediaLabel = stored?.text || '(النص الأصلي غير متوفر)';
-
-             addAlert({ id: targetId, type: 'DELETED', sender: `${senderName}${senderPhone ? ` • ${senderPhone}` : ''}`, messageText: stored?.text || mediaLabel, timeText: formatTime(now), remoteJid: targetJid, timestamp: Date.now() });
-
-             if (canReply(targetJid)) {
-               try {
-                 const replyText = `❌ *تم حذف رسالة من المحادثة*\n\n📱 *المرسل:* ${senderPhone || 'غير معروف'}\n👤 *الاسم:* ${senderName}\n✉ *الرسالة قبل الحذف:* ${mediaLabel}\n🕒 *تاريخ الرسالة:*  ${formatDate(now)} *الساعة:* ${formatTime(now)}\n\n⚠ *يرجى عدم حذف أي رسالة*`;
-                 await sock.sendMessage(targetJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
-               } catch (e) { }
-             }
-             if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) fs.unlinkSync(stored.mediaPath);
-             messageStore.delete(storeKey(targetJid, targetId));
-             continue;
-          }
-          continue; 
-        }
-
-        // معالجة الرسائل العادية
-        const text = extractText(msg.message);
-        const isImage = !!msg.message.imageMessage; const isVideo = !!msg.message.videoMessage; const isAudio = !!msg.message.audioMessage; const isDocument = !!msg.message.documentMessage; const isSticker = !!msg.message.stickerMessage;
-        if (!text && !isImage && !isVideo && !isAudio && !isDocument && !isSticker) continue;
-        const { jid, phone, name, isGroup, remoteJid } = getSenderInfo(msg);
-        const timestamp = (msg.messageTimestamp || Date.now() / 1000) * 1000;
-        let mediaPath = null; let mediaType = '';
-
-        if (isImage || isVideo || isAudio || isDocument || isSticker) {
-          try {
-            const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage });
-            const mime = msg.message.imageMessage?.mimetype || msg.message.videoMessage?.mimetype || msg.message.audioMessage?.mimetype || 'application/octet-stream';
-            let ext = '.bin';
-            if (mime.includes('jpeg')) ext = '.jpg'; else if (mime.includes('png')) ext = '.png'; else if (mime.includes('mp4')) ext = '.mp4'; else if (mime.includes('ogg')) ext = '.ogg'; else if (mime.includes('webp')) ext = '.webp';
-            if (isImage) { mediaType = 'image'; mediaPath = path.join(MEDIA_DIR, `${msg.key.id}${ext}`); }
-            else if (isVideo) { mediaType = 'video'; mediaPath = path.join(MEDIA_DIR, `${msg.key.id}${ext}`); }
-            else if (isAudio) { mediaType = 'audio'; mediaPath = path.join(MEDIA_DIR, `${msg.key.id}${ext}`); }
-            else if (isDocument) { mediaType = 'document'; mediaPath = path.join(MEDIA_DIR, `${msg.key.id}${ext}`); }
-            else if (isSticker) { mediaType = 'sticker'; mediaPath = path.join(MEDIA_DIR, `${msg.key.id}${ext}`); }
-            if (mediaPath) fs.writeFileSync(mediaPath, buffer);
-          } catch (err) {}
-        }
-
-        messageStore.set(storeKey(remoteJid, msg.key.id), { text: text || (isImage ? 'صورة' : isVideo ? 'فيديو' : isAudio ? 'تسجيل صوتي' : 'ملف'), mediaType, mediaPath, senderJid: jid, senderPhone: phone, senderName: name, isGroup, remoteJid, timestamp });
-        if (messageStore.size > MAX_MESSAGE_STORE) { const oldestKey = messageStore.keys().next().value; const oldestData = messageStore.get(oldestKey); if (oldestData?.mediaPath && fs.existsSync(oldestData.mediaPath)) fs.unlinkSync(oldestData.mediaPath); messageStore.delete(oldestKey); }
-      }
-    });
-
-    sock.ev.on('messages.update', async (updates) => {
-      for (const update of updates) {
-        const { key, update: upd } = update;
-        if (!key || !upd) continue;
-        
-        const originalId = upd.message?.protocolMessage?.key?.id || key.id;
-        const remoteJid = upd.message?.protocolMessage?.key?.remoteJid || key.remoteJid;
-        const stored = messageStore.get(storeKey(remoteJid, originalId));
-
-        const isRevoke = upd.messageStubType === proto.WebMessageInfo.StubType.REVOKE || (upd.message?.protocolMessage && upd.message.protocolMessage.type === proto.Message.ProtocolMessage.Type.REVOKE);
-        if (isRevoke) {
-          const senderName = stored?.senderName || 'غير معروف';
-          const senderPhone = stored?.senderPhone || '';
-          const senderJid = stored?.senderJid;
-          const now = new Date();
-
-          let mediaLabel = stored?.text || '(النص الأصلي غير متوفر)';
-          if (stored?.mediaType === 'image') mediaLabel = '📷 صورة (مرفقة بالأسفل)';
-          else if (stored?.mediaType === 'video') mediaLabel = '🎥 فيديو (مرفق بالأسفل)';
-          else if (stored?.mediaType === 'audio') mediaLabel = '🎙️ رسالة صوتية (مرفقة بالأسفل)';
-          else if (stored?.mediaType === 'document') mediaLabel = '📁 ملف (مرفق بالأسفل)';
-          else if (stored?.mediaType === 'sticker') mediaLabel = '🖼️ ملصق';
-
-          addAlert({ id: originalId, type: 'DELETED', sender: `${senderName}${senderPhone ? ` • ${senderPhone}` : ''}`, messageText: stored?.text || mediaLabel, timeText: formatTime(now), remoteJid, timestamp: Date.now() });
-
-          if (canReply(remoteJid)) {
-            try {
-              const replyText = `❌ *تم حذف رسالة من المحادثة*\n\n📱 *المرسل:* ${senderPhone || 'غير معروف'}\n👤 *الاسم:* ${senderName}\n✉ *الرسالة قبل الحذف:* ${mediaLabel}\n🕒 *تاريخ الرسالة:*  ${formatDate(now)} *الساعة:* ${formatTime(now)}\n\n⚠ *يرجى عدم حذف أي رسالة*`;
-              
-              if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) {
-                if (stored.mediaType === 'image') await sock.sendMessage(remoteJid, { image: { url: stored.mediaPath }, caption: replyText, mentions: senderJid ? [senderJid] : [] });
-                else if (stored.mediaType === 'video') await sock.sendMessage(remoteJid, { video: { url: stored.mediaPath }, caption: replyText, mentions: senderJid ? [senderJid] : [] });
-                else if (stored.mediaType === 'audio') { await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] }); await sock.sendMessage(remoteJid, { audio: { url: stored.mediaPath }, mimetype: 'audio/ogg; codecs=opus', ptt: true }); }
-                else await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
-              } else {
-                await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
-              }
-            } catch (e) { console.log('Error replying to delete:', e.message); }
-          }
-          if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) fs.unlinkSync(stored.mediaPath);
-          messageStore.delete(storeKey(remoteJid, originalId));
-          continue;
-        }
-
-        // 🛠️ التقاط التعديلات التي تأتي عبر التحديث (Update)
-        let newText = null;
-        if (upd.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
-          newText = extractText(upd.message.protocolMessage.editedMessage); 
-        } else if (upd.message?.editedMessage) {
-          newText = extractText(upd.message.editedMessage.message) || extractText(upd.message.editedMessage);
-        }
-
-        if (newText) {
-          const senderName = stored?.senderName || 'غير معروف';
-          const senderPhone = stored?.senderPhone || '';
-          const senderJid = stored?.senderJid;
-          const oldText = stored?.text || '(الرسالة الأصلية غير متوفرة)';
-          const now = new Date();
-
-          addAlert({ id: `${originalId}_edit_${Date.now()}`, type: 'EDITED', sender: `${senderName}${senderPhone ? ` • ${senderPhone}` : ''}`, messageText: `من: ${oldText}\nإلى: ${newText}`, timeText: formatTime(now), remoteJid, timestamp: Date.now() });
-
-          if (canReply(remoteJid)) {
-            try {
-              const replyText = `🚫 *تم تعديل رسالة من المحادثة*\n\n📱 *المرسل:* ${senderPhone || 'غير معروف'}\n👤 *الاسم:* ${senderName}\n✉ *الرسالة قبل التعديل:* ${oldText}\n📝 *الرسالة الجديدة:* ${newText}\n🕒 *تاريخ الرسالة:*  ${formatDate(now)} *الساعة:* ${formatTime(now)}\n\n⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
-              await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
-            } catch (e) { console.log('Error replying to edit:', e.message); }
-          }
-          if (stored) { stored.text = newText; messageStore.set(storeKey(remoteJid, originalId), stored); }
-        }
-      }
-    });
-
-    isConnecting = false;
-  } catch (err) {
-    isConnecting = false;
-    console.error('WhatsApp Connection Error:', err);
-    setTimeout(() => connectToWhatsApp().catch(console.error), 5000);
-  }
-}
-
-// ==========================================
-// 6. التنبيهات التلقائية (كل 12 ساعة)
-// ==========================================
-setInterval(async () => {
-  if (connectionStatus !== 'connected') return;
-  const threeDaysFromNow = new Date();
-  threeDaysFromNow.setDate(threeDaysFromNow.getDate() + 3);
-  
-  const expiringUsers = await User.find({
-    subscriptionEndDate: { $gte: new Date(), $lte: threeDaysFromNow }
-  });
-
-  for (const user of expiringUsers) {
-    try {
-      const jid = `${user.phone}@s.whatsapp.net`;
-      const msg = `⚠️ *تنبيه هام* ⚠️\n\nعزيزي ${user.name}،\nاشتراكك في NOVENT سينتهي بتاريخ ${formatDate(user.subscriptionEndDate)}.\nيرجى التجديد لتجنب انقطاع الخدمة.`;
-      await sock.sendMessage(jid, { text: msg });
-    } catch (e) { }
-  }
-}, 12 * 60 * 60 * 1000);
-
-// ==========================================
-// 7. المسارات العامة (QR, Health)
-// ==========================================
-app.post('/api/logout', async (req, res) => {
-  try {
-    if (sock && connectionStatus === 'connected') { 
-      await sock.logout(); 
-      connectionStatus = 'disconnected'; 
-      linkedPhone = null; 
-      await Session.deleteMany({}); // مسح الجلسة من قاعدة البيانات
-      res.json({ success: true, message: 'تم فصل الجهاز' }); 
-    }
-    else res.json({ success: false, message: 'الجهاز غير متصل بالفعل' });
+    if (session.reconnectTimer) { clearTimeout(session.reconnectTimer); session.reconnectTimer = null; }
+    if (session.sock && session.status === 'connected') { try { await session.sock.logout(); } catch {} }
+    await Session.deleteMany({ _id: { $regex: `^u:${userId}:` } });
+    session.sock = null;
+    session.status = 'disconnected';
+    session.qr = null;
+    session.linkedPhone = null;
+    res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
-app.get('/health', (req, res) => res.status(200).json({ ok: true, status: connectionStatus }));
+app.post('/api/admin/send-message', isAdmin, async (req, res) => {
+  const { userId, phone, message } = req.body;
+  let targetUser;
+  if (userId) targetUser = await User.findById(userId);
+  else if (phone) targetUser = await User.findOne({ phone });
+  if (!targetUser) return res.status(404).json({ message: 'المستخدم غير موجود' });
 
-app.get('/qr', async (req, res) => {
-  if (connectionStatus === 'connected') return res.send(`<html dir="rtl"><body style="text-align:center;padding:40px"><h2 style="color:green">✅ متصل</h2></body></html>`);
-  if (!latestQR) return res.send(`<html dir="rtl"><head><meta http-equiv="refresh" content="2"></head><body style="text-align:center;padding:40px;background:#121A25;color:#00E5FF"><h2>⏳ جاري تهيئة الواتساب...</h2></body></html>`);
-  
-  const qrImage = await QRCode.toDataURL(latestQR, { width: 320, margin: 2 });
-  res.send(`
-    <html dir="rtl">
-    <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
-    <body style="font-family:sans-serif;text-align:center;padding:10px;background:#121A25;margin:0;color:#00E5FF">
-      <h2 style="letter-spacing:2px; font-size:16px;">SCAN_TO_LINK</h2>
-      <img src="${qrImage}" style="border:4px solid #00E5FF;border-radius:12px;box-shadow:0 0 20px rgba(0,229,255,0.4);max-width:90%" />
-      <p style="color:#8892B0;font-size:10px;margin-top:10px;letter-spacing:1px;">AUTO_REFRESH_IN_15S</p>
-      <script>setTimeout(()=>location.reload(),15000)</script>
-    </body>
-    </html>
-  `);
+  const session = userSessions.get(String(targetUser._id));
+  if (!session || session.status !== 'connected' || !session.sock) {
+    return res.status(400).json({ message: 'واتساب المستخدم غير متصل' });
+  }
+  try {
+    await session.sock.sendMessage(`${targetUser.phone}@s.whatsapp.net`, { text: message });
+    res.json({ success: true, message: 'تم إرسال الرسالة' });
+  } catch (e) {
+    res.status(500).json({ success: false, message: 'فشل الإرسال', error: e.message });
+  }
 });
 
-app.get('/api/dashboard', (req, res) => {
-  res.json({ status: connectionStatus === 'connected' ? 'متصل' : 'غير متصل', connectionStatus, linkedPhone, deletedCount: alerts.filter((a) => a.type === 'DELETED').length, editedCount: alerts.filter((a) => a.type === 'EDITED').length, alerts: alerts.slice(0, 50) });
+// ==========================================
+// 11. Health
+// ==========================================
+app.get('/health', (req, res) => {
+  res.status(200).json({
+    ok: true,
+    activeSessions: [...userSessions.values()].filter(s => s.status === 'connected').length,
+    totalSessions: userSessions.size,
+  });
 });
 
-app.listen(PORT, () => {
-  console.log(`🚀 NOVENT SaaS Server listening on port ${PORT}`);
-  connectToWhatsApp().catch(console.error);
+// ==========================================
+// 12. Periodic Jobs
+// ==========================================
+// Subscription reminders (every 12h)
+setInterval(async () => {
+  try {
+    const threeDaysFromNow = new Date();
+    threeDaysFromNow.setDate(threeDaysFromNow.getDate() + 3);
+    const expiringUsers = await User.find({
+      subscriptionEndDate: { $gte: new Date(), $lte: threeDaysFromNow }
+    });
+    for (const user of expiringUsers) {
+      const session = userSessions.get(String(user._id));
+      if (!session || session.status !== 'connected' || !session.sock) continue;
+      try {
+        await session.sock.sendMessage(`${user.phone}@s.whatsapp.net`, {
+          text: `⚠️ *تنبيه هام* ⚠️\n\nعزيزي ${user.name}،\nاشتراكك في NOVENT سينتهي بتاريخ ${formatDate(user.subscriptionEndDate)}.\nيرجى التجديد لتجنب انقطاع الخدمة.`,
+        });
+      } catch {}
+    }
+  } catch {}
+}, 12 * 60 * 60 * 1000);
+
+// Media cleanup (every 6h, drop files older than 48h)
+setInterval(() => {
+  try {
+    const files = fs.readdirSync(MEDIA_DIR);
+    const now = Date.now();
+    for (const f of files) {
+      try {
+        const stat = fs.statSync(path.join(MEDIA_DIR, f));
+        if (now - stat.mtimeMs > 48 * 60 * 60 * 1000) fs.unlinkSync(path.join(MEDIA_DIR, f));
+      } catch {}
+    }
+  } catch {}
+}, 6 * 60 * 60 * 1000);
+
+// ==========================================
+// 13. Server Start
+// ==========================================
+app.listen(PORT, async () => {
+  console.log(`🚀 NOVENT SaaS Server (multi-tenant) listening on port ${PORT}`);
+  // Auto-reconnect all users who had a session stored
+  try {
+    const ids = await Session.distinct('_id', { _id: /^u:[^:]+:creds$/ });
+    const userIds = ids.map(id => id.match(/^u:([^:]+):creds$/)?.[1]).filter(Boolean);
+    if (userIds.length) {
+      console.log(`🔄 Reconnecting ${userIds.length} WhatsApp session(s)...`);
+      for (const uid of userIds) {
+        try { await connectUserWhatsApp(uid); } catch (e) { console.error(`Reconnect ${uid} failed:`, e.message); }
+        await new Promise(r => setTimeout(r, 800));
+      }
+    }
+  } catch (e) {
+    console.error('Auto-reconnect failed:', e.message);
+  }
 });
