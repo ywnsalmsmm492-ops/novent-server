@@ -21,7 +21,7 @@ const {
   BufferJSON,
   proto,
   getContentType,
-} = require('@whiskeysockets/baileys');
+} = require('@trashcore/baileys');
 const { Boom } = require('@hapi/boom');
 
 const app = express();
