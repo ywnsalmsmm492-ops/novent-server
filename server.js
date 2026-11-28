@@ -1,6 +1,6 @@
 // ============================================================
 // NOVENT Server V10 Final — Multi-Tenant SaaS (Per-User WhatsApp)
-// + Browser-friendly /qr (token | phone+password)
+// + Browser-friendly /qr (Login Form)
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -781,25 +781,16 @@ setInterval(() => {
 }, 6 * 60 * 60 * 1000);
 
 // ==========================================
-// 13. Browser-friendly /qr
+// 13. Browser-friendly /qr (Login Form)
 // ==========================================
 async function resolveUserIdFromRequest(req) {
-  // 1) Authorization header
   const h = req.headers.authorization;
   if (h && h.startsWith('Bearer ')) {
-    try {
-      const d = jwt.verify(h.split(' ')[1], JWT_SECRET);
-      if (d.id) return d.id;
-    } catch {}
+    try { const d = jwt.verify(h.split(' ')[1], JWT_SECRET); if (d.id) return d.id; } catch {}
   }
-  // 2) ?token=...
   if (req.query.token) {
-    try {
-      const d = jwt.verify(req.query.token, JWT_SECRET);
-      if (d.id) return d.id;
-    } catch {}
+    try { const d = jwt.verify(req.query.token, JWT_SECRET); if (d.id) return d.id; } catch {}
   }
-  // 3) ?phone=...&password=...
   if (req.query.phone && req.query.password) {
     const user = await User.findOne({ phone: req.query.phone });
     if (user) {
@@ -813,20 +804,79 @@ async function resolveUserIdFromRequest(req) {
 app.get('/qr', async (req, res) => {
   try {
     const userId = await resolveUserIdFromRequest(req);
+    
+    // 🔒 صفحة تسجيل الدخول (إذا لم يوجد توكن)
     if (!userId) {
-      return res.status(401).send(`
-        <html dir="rtl"><head><meta charset="utf-8"><title>NOVENT QR</title></head>
-        <body style="font-family:sans-serif;background:#121A25;color:#00E5FF;text-align:center;padding:40px">
-          <h2>🔒 مطلوب توكن</h2>
-          <p style="color:#8892B0">لا يمكن عرض QR بدون مصادقة.</p>
-          <p>افتح أحد الروابط التالية:</p>
-          <code style="display:block;background:#1a2536;padding:10px;border-radius:8px;margin:10px auto;max-width:600px;word-break:break-all">
-            /qr?token=YOUR_JWT_TOKEN
-          </code>
-          <code style="display:block;background:#1a2536;padding:10px;border-radius:8px;margin:10px auto;max-width:600px">
-            /qr?phone=010XXXXXXXX&amp;password=YOUR_PASSWORD
-          </code>
-        </body></html>
+      return res.send(`
+        <!DOCTYPE html>
+        <html dir="rtl">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>NOVENT - ربط واتساب</title>
+          <style>
+            body { font-family: sans-serif; background: #121A25; color: #00E5FF; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+            .box { background: #1a2536; padding: 30px; border-radius: 12px; box-shadow: 0 0 20px rgba(0,229,255,0.1); text-align: center; width: 320px; }
+            input { width: 100%; padding: 12px; margin: 10px 0; border-radius: 6px; border: 1px solid #334; background: #0d131c; color: #fff; box-sizing: border-box; outline: none; font-size: 14px; }
+            input:focus { border-color: #00E5FF; }
+            button { width: 100%; padding: 12px; background: #00E5FF; color: #000; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; margin-top: 10px; transition: 0.3s; font-size: 16px; }
+            button:hover { background: #00b8cc; }
+            h2 { margin-top: 0; font-size: 22px; letter-spacing: 1px; }
+            #error { color: #ff4444; font-size: 13px; margin-top: 15px; display: none; font-weight: bold; }
+          </style>
+        </head>
+        <body>
+          <div class="box">
+            <h2>ربط الواتساب</h2>
+            <p style="color:#8892B0; font-size: 13px;">أدخل بيانات حسابك لعرض الباركود الخاص بك</p>
+            <input type="text" id="phone" placeholder="رقم الهاتف" />
+            <input type="password" id="password" placeholder="كلمة المرور" />
+            <button onclick="login()">دخول وعرض الباركود</button>
+            <div id="error"></div>
+          </div>
+          <script>
+            async function login() {
+              const phone = document.getElementById('phone').value;
+              const password = document.getElementById('password').value;
+              const errDiv = document.getElementById('error');
+              const btn = document.querySelector('button');
+              
+              if (!phone || !password) {
+                errDiv.style.display = 'block';
+                errDiv.innerText = 'يرجى إدخال الرقم وكلمة المرور';
+                return;
+              }
+
+              btn.innerText = 'جاري التحقق...';
+              btn.disabled = true;
+              errDiv.style.display = 'none';
+
+              try {
+                const res = await fetch('/api/auth/login', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ phone, password })
+                });
+                const data = await res.json();
+                
+                if (data.token) {
+                  window.location.href = '/qr?token=' + data.token;
+                } else {
+                  errDiv.style.display = 'block';
+                  errDiv.innerText = data.message || 'بيانات الدخول غير صحيحة';
+                  btn.innerText = 'دخول وعرض الباركود';
+                  btn.disabled = false;
+                }
+              } catch (e) {
+                errDiv.style.display = 'block';
+                errDiv.innerText = 'حدث خطأ في الاتصال بالسيرفر';
+                btn.innerText = 'دخول وعرض الباركود';
+                btn.disabled = false;
+              }
+            }
+          </script>
+        </body>
+        </html>
       `);
     }
 
@@ -835,7 +885,7 @@ app.get('/qr', async (req, res) => {
     if (session.status === 'connected') {
       return res.send(`<html dir="rtl"><head><meta charset="utf-8"></head>
         <body style="text-align:center;padding:40px;background:#121A25;color:#00E5FF;font-family:sans-serif">
-          <h2>✅ متصل</h2>
+          <h2>✅ متصل بنجاح</h2>
           <p style="color:#8892B0">الرقم المرتبط: ${session.linkedPhone || '—'}</p>
         </body></html>`);
     }
