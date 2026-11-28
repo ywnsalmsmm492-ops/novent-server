@@ -1,5 +1,5 @@
 // ============================================================
-// NOVENT Server V25.1 — (Fixed WhatsApp Connection & QR)
+// NOVENT Server V25.2 — (Production-Ready QR & Connection)
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -24,7 +24,7 @@ const {
 } = require('@whiskeysockets/baileys');
 const { Boom } = require('@hapi/boom');
 
-// ============ ENV VALIDATION ============
+// ============ ENV ============
 const PORT        = process.env.PORT || 3000;
 const JWT_SECRET  = process.env.JWT_SECRET;
 const MONGO_URI   = process.env.MONGO_URI;
@@ -89,7 +89,7 @@ function getSenderInfo(msg) {
   return { jid: senderJid, phone, name, isGroup, remoteJid };
 }
 
-// ============ AUTH MIDDLEWARE ============
+// ============ AUTH ============
 function authMiddleware(requiredRole) {
   return (req, res, next) => {
     const h = req.headers.authorization;
@@ -104,7 +104,6 @@ function authMiddleware(requiredRole) {
 const isUser = authMiddleware(null);
 const isAdmin = authMiddleware('admin');
 
-// ============ AUTH ROUTES ============
 app.post('/api/auth/register', loginLimiter, async (req, res) => {
   try {
     const { name, phone, password } = req.body;
@@ -127,14 +126,14 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
   } catch (err) { res.status(500).json({ message: 'خطأ', error: err.message }); }
 });
 
-// ============ SESSION MANAGER ============
+// ============ SESSION ============
 const userSessions = new Map();
 class UserSession {
   constructor(userId) {
     this.userId = userId; this.sock = null; this.qr = null; this.status = 'disconnected';
     this.linkedPhone = null; this.alerts = []; this.messageStore = new Map();
     this.isConnecting = false; this.error = null; this.startTime = null;
-    this.retryCount = 0;
+    this.retryCount = 0; this.lastCloseCode = null;
   }
   addAlert(a) { this.alerts.unshift(a); if (this.alerts.length > 100) this.alerts.pop(); }
 }
@@ -175,17 +174,23 @@ async function useMongoAuthState(userId) {
 }
 
 // ============ WHATSAPP CONNECT ============
+const WA_REASON_MAP = {
+  401: 'تم تسجيل الخروج من جهاز آخر — أعد الربط',
+  403: 'واتساب رفض الاتصال — IP السيرفر محظور مؤقتاً',
+  405: 'نسخة Baileys قديمة — حدّث الحزمة عبر npm update',
+  408: 'انتهت مهلة خوادم واتساب — أعد المحاولة',
+  428: 'اتصال مرفوض — السيرفر قد يكون محظوراً',
+  440: 'انتهت جلسة الواتساب — أعد الربط',
+  500: 'خطأ داخلي في خوادم واتساب — أعد المحاولة',
+  503: 'خوادم واتساب مشغولة — أعد المحاولة بعد دقيقة',
+};
+
 async function connectUserWhatsApp(userId) {
   const session = getUserSession(userId);
 
-  // ✅ منع الاتصال المزدوج (يمنع socket ثاني يمسح QR الأول)
-  if (session.isConnecting) {
-    console.log(`[WA SKIP] Already connecting for user: ${userId}`);
-    return;
-  }
+  if (session.isConnecting) { console.log(`[WA SKIP] Already connecting: ${userId}`); return; }
   if (session.status === 'connected') return;
 
-  // إغلاق أي اتصال قديم عالق
   if (session.sock) {
     try { await session.sock.ws.close(); } catch (e) {}
     try { session.sock.ev.removeAllListeners(); } catch (e) {}
@@ -199,20 +204,30 @@ async function connectUserWhatsApp(userId) {
   session.startTime = Date.now();
 
   try {
-    console.log(`[WA INIT] Connecting for user: ${userId}`);
-    const { state, saveCreds } = await useMongoAuthState(userId);
+    // ✅ تحقّق MongoDB أولاً — يمنع التعليق
+    if (mongoose.connection.readyState !== 1) {
+      throw new Error('MongoDB غير متصل — انتظر ثوانٍ وأعد المحاولة');
+    }
 
-    // ✅ جلب الإصدار مع timeout 8 ثوانٍ (لا نُعلّق الاتصال إذا فشل)
-    let version = [2, 3000, 1015901307];
+    console.log(`[WA INIT] Connecting for user: ${userId}`);
+    const { state, saveCreds } = await Promise.race([
+      useMongoAuthState(userId),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('MongoDB auth state timeout (10s)')), 10000))
+    ]);
+
+    // ✅ جلب الإصدار مع timeout، مع fallback حديث
+    let version = [2, 3000, 1027934701];
     try {
       const fetched = await Promise.race([
         fetchLatestBaileysVersion(),
         new Promise((_, rej) => setTimeout(() => rej(new Error('version timeout')), 8000))
       ]);
-      version = fetched.version;
-      console.log(`[WA VERSION] Using ${version.join('.')}`);
+      if (fetched && fetched.version) {
+        version = fetched.version;
+        console.log(`[WA VERSION] Fetched: ${version.join('.')}`);
+      }
     } catch (e) {
-      console.log('[WA WARN] Using fallback version:', version.join('.'));
+      console.log(`[WA WARN] fetchLatestBaileysVersion failed (${e.message}) — using fallback ${version.join('.')}`);
     }
 
     session.sock = makeWASocket({
@@ -224,6 +239,7 @@ async function connectUserWhatsApp(userId) {
       syncFullHistory: false,
       connectTimeoutMs: 60000,
       keepAliveIntervalMs: 15000,
+      emitOwnEvents: false,
       getMessage: async (key) => {
         const s = session.messageStore.get(storeKey(key.remoteJid, key.id));
         return s?.rawMessage || { conversation: s?.text || '' };
@@ -234,13 +250,14 @@ async function connectUserWhatsApp(userId) {
 
     session.sock.ev.on('connection.update', (upd) => {
       const { connection, lastDisconnect, qr } = upd;
-      console.log(`[WA UPDATE] User: ${userId} | Conn: ${connection} | QR: ${!!qr}`);
+      console.log(`[WA UPDATE] User: ${userId} | Conn: ${connection || '-'} | QR: ${!!qr}`);
 
       if (qr) {
         session.qr = qr;
         session.status = 'awaiting_scan';
         session.isConnecting = false;
         session.error = null;
+        console.log(`✅ [${userId}] QR ready — status: awaiting_scan`);
       }
 
       if (connection === 'open') {
@@ -249,6 +266,7 @@ async function connectUserWhatsApp(userId) {
         session.isConnecting = false;
         session.error = null;
         session.retryCount = 0;
+        session.lastCloseCode = null;
         session.linkedPhone = (session.sock.user?.id || '').split(':')[0].split('@')[0] || null;
         console.log(`✅ [${userId}] WhatsApp Connected as ${session.linkedPhone}`);
       }
@@ -257,19 +275,21 @@ async function connectUserWhatsApp(userId) {
         const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
         session.isConnecting = false;
         session.qr = null;
+        session.lastCloseCode = code;
 
         if (code === DisconnectReason.loggedOut) {
           session.status = 'needs_reauth';
-          session.error = 'تم تسجيل الخروج من الواتساب. أعد المحاولة.';
+          session.error = WA_REASON_MAP[401];
           BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
+          console.log(`[WA CLOSE] ${userId} — loggedOut (401)`);
         } else if (code === DisconnectReason.restartRequired) {
-          console.log(`[WA RESTART] User: ${userId} — restarting...`);
+          console.log(`[WA RESTART] ${userId} — restarting in 1s`);
           session.status = 'disconnected';
           setTimeout(() => connectUserWhatsApp(userId).catch(() => {}), 1000);
         } else {
           session.status = 'failed';
-          session.error = `انقطع الاتصال (كود: ${code || 'unknown'}). اضغط إعادة المحاولة.`;
-          console.log(`[WA CLOSE] User: ${userId} disconnected. Code: ${code}`);
+          session.error = WA_REASON_MAP[code] || `انقطع الاتصال (كود: ${code || 'unknown'}) — أعد المحاولة`;
+          console.log(`[WA CLOSE] ${userId} — code: ${code} — ${session.error}`);
         }
       }
     });
@@ -356,28 +376,18 @@ async function connectUserWhatsApp(userId) {
       }
     });
   } catch (err) {
-    console.error(`[WA FATAL] User: ${userId} | Error: ${err.message}`);
+    console.error(`[WA FATAL] User: ${userId} | ${err.message}`);
     session.isConnecting = false;
     session.status = 'failed';
-    session.error = err.message;
+    session.error = err.message || 'فشل بدء الاتصال';
   }
 }
 
 // ============ USER ROUTES ============
 app.post('/api/user/connect', isUser, (req, res) => {
   const s = getUserSession(req.user.id);
-
-  // إذا كان متصلاً بالفعل، لا تعيد التشغيل
-  if (s.status === 'connected') {
-    return res.json({ success: true, status: 'connected' });
-  }
-
-  // إذا كان ما زال في طور الاتصال، لا تقطع العملية
-  if (s.isConnecting) {
-    return res.json({ success: true, status: 'connecting' });
-  }
-
-  // إعادة المحاولة: إذا فشل سابقاً، اسمح بإعادة البدء
+  if (s.status === 'connected') return res.json({ success: true, status: 'connected' });
+  if (s.isConnecting) return res.json({ success: true, status: 'connecting' });
   connectUserWhatsApp(req.user.id).catch(console.error);
   res.json({ success: true, status: 'connecting' });
 });
@@ -387,7 +397,7 @@ app.get('/api/user/dashboard', isUser, (req, res) => {
   res.json({ status: s.status, linkedPhone: s.linkedPhone, alerts: s.alerts.slice(0, 50) });
 });
 
-// ============ SMART QR PAGE ============
+// ============ QR STATUS ============
 app.get('/api/qr/status', async (req, res) => {
   const token = req.query.token;
   if (!token) return res.status(401).json({ error: 'Missing token' });
@@ -395,22 +405,31 @@ app.get('/api/qr/status', async (req, res) => {
     const d = jwt.verify(token, JWT_SECRET);
     const s = getUserSession(d.id);
 
-    // ✅ مهلة 45 ثانية (كانت 20 — أقصر من connectTimeoutMs)
-    if (s.status === 'connecting' && s.startTime && (Date.now() - s.startTime > 45000)) {
+    // مهلة 50 ثانية — أطول من connectTimeoutMs (60s) لتجنب الإنذار الكاذب
+    if (s.status === 'connecting' && s.startTime && (Date.now() - s.startTime > 50000)) {
       s.status = 'failed';
       s.isConnecting = false;
-      s.error = 'تأخر الاتصال بخوادم واتساب. قد يكون السيرفر محظوراً مؤقتاً من واتساب. يرجى المحاولة بعد قليل أو تغيير السيرفر.';
+      s.error = WA_REASON_MAP[408] || 'تأخر الاتصال بخوادم واتساب — أعد المحاولة';
       try { if (s.sock) await s.sock.ws.close(); } catch (e) {}
+    }
+
+    let qrDataUrl = null;
+    if (s.qr) {
+      try { qrDataUrl = await QRCode.toDataURL(s.qr, { width: 320, margin: 2 }); }
+      catch (e) { console.log('[QR ENCODE ERROR]', e.message); }
     }
 
     res.json({
       status: s.status,
-      qr: s.qr ? await QRCode.toDataURL(s.qr, { width: 320, margin: 2 }) : null,
-      error: s.error
+      qr: qrDataUrl,
+      error: s.error,
+      lastCloseCode: s.lastCloseCode || null,
+      isConnecting: s.isConnecting
     });
   } catch { res.status(401).json({ error: 'Invalid token' }); }
 });
 
+// ============ QR PAGE ============
 app.get('/qr', (req, res) => {
   res.send(`
     <!DOCTYPE html>
@@ -427,6 +446,7 @@ app.get('/qr', (req, res) => {
         .error { color: #FF747B; } .hidden { display: none !important; }
         .card { background: #1a2633; padding: 30px; border-radius: 16px; display: inline-block; width: 90%; max-width: 400px; margin-top: 20px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
         .btn-retry { background: #FF747B; color: #fff; }
+        .code { color: #82938F; font-size: 12px; margin-top: 8px; }
       </style>
     </head>
     <body>
@@ -454,13 +474,11 @@ app.get('/qr', (req, res) => {
           document.getElementById('qr-section').classList.add('hidden');
         }
 
-        // ✅ بدء الاتصال فعلياً + متابعة الحالة
         async function showQR() {
           document.getElementById('login-section').classList.add('hidden');
           document.getElementById('qr-section').classList.remove('hidden');
           document.getElementById('content').innerHTML = '<div class="spinner"></div><p>جاري التهيئة...</p>';
 
-          // ← هذا هو السطر الذي كان ناقصاً
           try {
             await fetch('/api/user/connect', {
               method: 'POST',
@@ -478,7 +496,6 @@ app.get('/qr', (req, res) => {
           const password = document.getElementById('password').value;
           const err = document.getElementById('login-error');
           err.textContent = '';
-
           try {
             const res = await fetch('/api/auth/login', {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -507,18 +524,20 @@ app.get('/qr', (req, res) => {
               el.innerHTML = '<h2>✅ متصل بنجاح</h2>';
               if (interval) clearInterval(interval);
             } else if (data.qr) {
-              el.innerHTML = '<img src="' + data.qr + '" />';
+              el.innerHTML = '<img src="' + data.qr + '" />' +
+                             '<p style="color:#82938F;font-size:13px;margin-top:10px;">افتح واتساب ← الأجهزة المرتبطة ← ربط جهاز</p>';
             } else if (data.error || data.status === 'failed' || data.status === 'needs_reauth') {
-              el.innerHTML = '<h2 class="error" style="font-size:14px;">❌ ' + (data.error || 'فشل الاتصال') + '</h2>' +
+              const code = data.lastCloseCode ? '<p class="code">كود: ' + data.lastCloseCode + '</p>' : '';
+              el.innerHTML = '<h2 class="error" style="font-size:14px;">❌ ' + (data.error || 'فشل الاتصال') + '</h2>' + code +
                              '<button class="btn-retry" onclick="retry()">إعادة المحاولة الآن</button>';
               if (interval) clearInterval(interval);
             } else if (data.status === 'disconnected') {
-              // ✅ حالة كانت معلّقة سابقاً بالـ spinner — نعرض زر إعادة المحاولة
               el.innerHTML = '<p class="error">لم يبدأ الاتصال بعد.</p>' +
                              '<button class="btn-retry" onclick="retry()">تشغيل الربط</button>';
               if (interval) clearInterval(interval);
             } else {
-              el.innerHTML = '<div class="spinner"></div><p>انتظر يتم توليد الباركود...</p>';
+              el.innerHTML = '<div class="spinner"></div><p>انتظر يتم توليد الباركود...</p>' +
+                             '<p class="code">الحالة: ' + data.status + '</p>';
             }
           } catch (e) { document.getElementById('content').innerHTML = '<p class="error">خطأ في الاتصال...</p>'; }
         }
@@ -533,21 +552,16 @@ app.get('/qr', (req, res) => {
 
         if (!token) {
           const saved = localStorage.getItem('novent_token');
-          if (saved) {
-            token = saved; history.replaceState(null, '', '?token=' + token); showQR();
-          } else {
-            showLogin();
-          }
-        } else {
-          showQR();
-        }
+          if (saved) { token = saved; history.replaceState(null, '', '?token=' + token); showQR(); }
+          else showLogin();
+        } else showQR();
       </script>
     </body>
     </html>
   `);
 });
 
-// ============ ADMIN ROUTES ============
+// ============ ADMIN ============
 app.post('/api/admin/login', loginLimiter, (req, res) => {
   const { username, password } = req.body || {};
   if (username === ADMIN_USER && password === ADMIN_PASS) {
@@ -581,13 +595,10 @@ app.post('/api/admin/renew', isAdmin, async (req, res) => {
     if (!phone || !n || n < 1) return res.status(400).json({ message: 'بيانات غير صالحة' });
     const user = await User.findOne({ phone });
     if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
-
     const base = user.subscriptionEndDate && user.subscriptionEndDate > new Date() ? new Date(user.subscriptionEndDate) : new Date();
     base.setDate(base.getDate() + n); user.subscriptionEndDate = base; await user.save();
-
     let notificationSent = false;
     const s = getUserSession(String(user._id));
-
     if (s.sock && s.status === 'connected') {
       let cleanPhone = user.phone.replace(/\D/g, '');
       if (cleanPhone.startsWith('0')) cleanPhone = '966' + cleanPhone.substring(1);
@@ -596,7 +607,7 @@ app.post('/api/admin/renew', isAdmin, async (req, res) => {
         notificationSent = true;
       } catch (e) {}
     }
-    res.json({ success: true, message: notificationSent ? 'تم التجديد وإرسال الإشعار.' : 'تم التجديد، لكن الإشعار لم يُرسل (المستخدم غير متصل حالياً).', newDate: base });
+    res.json({ success: true, message: notificationSent ? 'تم التجديد وإرسال الإشعار.' : 'تم التجديد، لكن الإشعار لم يُرسل (المستخدم غير متصل).', newDate: base });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -611,8 +622,25 @@ app.post('/api/admin/reset-password', isAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// ✅ مُشخِّص تشخيصي (للمستخدم نفسه فقط)
+app.get('/api/debug/session', isUser, (req, res) => {
+  const s = getUserSession(req.user.id);
+  res.json({
+    status: s.status,
+    hasQR: !!s.qr,
+    isConnecting: s.isConnecting,
+    startAgoMs: s.startTime ? Date.now() - s.startTime : null,
+    linkedPhone: s.linkedPhone,
+    error: s.error,
+    lastCloseCode: s.lastCloseCode,
+    mongoReady: mongoose.connection.readyState === 1,
+    uptime: Math.floor(process.uptime()),
+  });
+});
+
 app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
 
 app.listen(PORT, () => {
-  console.log('🚀 NOVENT V25.1 on :' + PORT);
+  console.log('🚀 NOVENT V25.2 on :' + PORT);
+  console.log('   Node:', process.version, '| Baileys:', require('@whiskeysockets/baileys/package.json').version);
 });
