@@ -1,5 +1,5 @@
 // ============================================================
-// NOVENT Server V25.2 — (Production-Ready QR & Connection)
+// NOVENT Server V25.3 — (Final QR Fix)
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -177,9 +177,9 @@ async function useMongoAuthState(userId) {
 const WA_REASON_MAP = {
   401: 'تم تسجيل الخروج من جهاز آخر — أعد الربط',
   403: 'واتساب رفض الاتصال — IP السيرفر محظور مؤقتاً',
-  405: 'نسخة Baileys قديمة — حدّث الحزمة عبر npm update',
+  405: 'نسخة واتساب ويب مرفوضة — جاري استخدام نسخة حديثة',
   408: 'انتهت مهلة خوادم واتساب — أعد المحاولة',
-  428: 'اتصال مرفوض — السيرفر قد يكون محظوراً',
+  428: 'اتصال مرفوض — جاري تجربة نسخة واتساب أحدث',
   440: 'انتهت جلسة الواتساب — أعد الربط',
   500: 'خطأ داخلي في خوادم واتساب — أعد المحاولة',
   503: 'خوادم واتساب مشغولة — أعد المحاولة بعد دقيقة',
@@ -204,7 +204,6 @@ async function connectUserWhatsApp(userId) {
   session.startTime = Date.now();
 
   try {
-    // ✅ تحقّق MongoDB أولاً — يمنع التعليق
     if (mongoose.connection.readyState !== 1) {
       throw new Error('MongoDB غير متصل — انتظر ثوانٍ وأعد المحاولة');
     }
@@ -215,19 +214,25 @@ async function connectUserWhatsApp(userId) {
       new Promise((_, rej) => setTimeout(() => rej(new Error('MongoDB auth state timeout (10s)')), 10000))
     ]);
 
-    // ✅ جلب الإصدار مع timeout، مع fallback حديث
-    let version = [2, 3000, 1027934701];
+    // ✅ إصدار واتساب ويب حديث — 2.3000.x القديم مرفوض (405/428)
+    let version = [2, 3000, 1044015310];
     try {
       const fetched = await Promise.race([
         fetchLatestBaileysVersion(),
         new Promise((_, rej) => setTimeout(() => rej(new Error('version timeout')), 8000))
       ]);
       if (fetched && fetched.version) {
-        version = fetched.version;
-        console.log(`[WA VERSION] Fetched: ${version.join('.')}`);
+        const fetchedStr = fetched.version.join('.');
+        // لا تستخدم 2.3000.102xxxxx القديمة إذا أرجعها الخادم
+        if (fetched.version[2] >= 1040000000) {
+          version = fetched.version;
+          console.log(`[WA VERSION] Fetched: ${version.join('.')}`);
+        } else {
+          console.log(`[WA WARN] Fetched stale version ${fetchedStr} — keeping fixed ${version.join('.')}`);
+        }
       }
     } catch (e) {
-      console.log(`[WA WARN] fetchLatestBaileysVersion failed (${e.message}) — using fallback ${version.join('.')}`);
+      console.log(`[WA WARN] fetchLatestBaileysVersion failed (${e.message}) — using fixed ${version.join('.')}`);
     }
 
     session.sock = makeWASocket({
@@ -235,7 +240,8 @@ async function connectUserWhatsApp(userId) {
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
       printQRInTerminal: false,
       logger: pino({ level: 'silent' }),
-      browser: Browsers.macOS('Desktop'),
+      // ✅ Browsers.macOS('Desktop') معروف أنه يمنع ظهور QR
+      browser: Browsers.ubuntu('Chrome'),
       syncFullHistory: false,
       connectTimeoutMs: 60000,
       keepAliveIntervalMs: 15000,
@@ -405,7 +411,6 @@ app.get('/api/qr/status', async (req, res) => {
     const d = jwt.verify(token, JWT_SECRET);
     const s = getUserSession(d.id);
 
-    // مهلة 50 ثانية — أطول من connectTimeoutMs (60s) لتجنب الإنذار الكاذب
     if (s.status === 'connecting' && s.startTime && (Date.now() - s.startTime > 50000)) {
       s.status = 'failed';
       s.isConnecting = false;
@@ -622,7 +627,7 @@ app.post('/api/admin/reset-password', isAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// ✅ مُشخِّص تشخيصي (للمستخدم نفسه فقط)
+// ✅ مُشخِّص تشخيصي
 app.get('/api/debug/session', isUser, (req, res) => {
   const s = getUserSession(req.user.id);
   res.json({
@@ -641,6 +646,6 @@ app.get('/api/debug/session', isUser, (req, res) => {
 app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
 
 app.listen(PORT, () => {
-  console.log('🚀 NOVENT V25.2 on :' + PORT);
+  console.log('🚀 NOVENT V25.3 on :' + PORT);
   console.log('   Node:', process.version, '| Baileys:', require('@whiskeysockets/baileys/package.json').version);
 });
