@@ -1,9 +1,7 @@
 // ============================================================
-// NOVENT Server V21 — Stable SaaS (Multi-User) 
+// NOVENT Server V22 — Stable SaaS + Fixed Edit (Encrypted)
 // ✅ Uses stable Baileys 6.x
-// ✅ Per-user WhatsApp sessions
-// ✅ Exact reply templates for Delete/Edit
-// ✅ Full Media support
+// ✅ Detects encrypted edits (WhatsApp 2025)
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -92,7 +90,7 @@ const isUser = (req, res, next) => {
 // ==========================================
 // 3. إدارة جلسات الواتساب (Session Manager)
 // ==========================================
-const userSessions = new Map(); // userId -> UserSession
+const userSessions = new Map();
 
 class UserSession {
   constructor(userId) {
@@ -157,7 +155,6 @@ async function connectUserWhatsApp(userId) {
       syncFullHistory: false,
       getMessage: async (key) => {
         const stored = session.messageStore.get(storeKey(key.remoteJid, key.id));
-        // لإصلاح مشكلة التعديل والحذف، يجب إرجاع كائن الرسالة كما هو
         return stored?.rawMessage || { conversation: stored?.text || '' };
       }
     });
@@ -185,41 +182,139 @@ async function connectUserWhatsApp(userId) {
       }
     });
 
-    // استقبال الرسائل الجديدة
+    // ==========================================
+    // استقبال الرسائل والتعديلات المشفرة (Upsert)
+    // ==========================================
     session.sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify') return;
+      
       for (const msg of messages) {
-        if (msg.key.fromMe || !msg.message || msg.message.protocolMessage) continue;
-        const text = extractText(msg.message);
-        const isImage = !!msg.message.imageMessage; const isVideo = !!msg.message.videoMessage; const isAudio = !!msg.message.audioMessage;
-        if (!text && !isImage && !isVideo && !isAudio) continue;
+        try {
+          // 1. التقاط التعديل المشفر الجديد (WhatsApp 2025+)
+          if (msg.message?.secretEncryptedMessage?.secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT) {
+            const targetKey = msg.message.secretEncryptedMessage.targetMessageKey;
+            if (!targetKey || !targetKey.id) continue;
 
-        const { jid, phone, name, isGroup, remoteJid } = getSenderInfo(msg);
-        const timestamp = (msg.messageTimestamp || Date.now() / 1000) * 1000;
-        let mediaPath = null; let mediaType = '';
+            const stored = session.messageStore.get(storeKey(targetKey.remoteJid, targetKey.id));
+            if (!stored || !stored.messageSecret) {
+              console.warn(`[${userId}] ⚠️ Edit missing secret for: ${targetKey.id}`);
+              continue;
+            }
 
-        if (isImage || isVideo || isAudio) {
-          try {
-            const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: session.sock.updateMediaMessage });
-            const mime = msg.message.imageMessage?.mimetype || msg.message.videoMessage?.mimetype || msg.message.audioMessage?.mimetype || 'application/octet-stream';
-            let ext = '.bin';
-            if (mime.includes('jpeg')) ext = '.jpg'; else if (mime.includes('png')) ext = '.png'; else if (mime.includes('mp4')) ext = '.mp4'; else if (mime.includes('ogg')) ext = '.ogg';
-            if (isImage) { mediaType = 'image'; mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`); }
-            else if (isVideo) { mediaType = 'video'; mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`); }
-            else if (isAudio) { mediaType = 'audio'; mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`); }
-            if (mediaPath) fs.writeFileSync(mediaPath, buffer);
-          } catch (err) {}
+            // محاولة قراءة النص المعدل بعد فك التشفير الداخلي
+            const newText = extractText(msg.message.secretEncryptedMessage.editedMessage?.message);
+            
+            if (newText) {
+              const senderName = stored.senderName || 'غير معروف';
+              const senderPhone = stored.senderPhone || '';
+              const senderJid = stored.senderJid;
+              const oldText = stored.text || '(الرسالة الأصلية غير متوفرة)';
+              const now = new Date();
+              const remoteJid = targetKey.remoteJid;
+
+              session.addAlert({
+                id: `${targetKey.id}_edit_${Date.now()}`,
+                type: 'EDITED',
+                sender: `${senderName} • ${senderPhone}`,
+                messageText: `من: ${oldText}\nإلى: ${newText}`,
+                timeText: formatTime(now),
+                remoteJid,
+                timestamp: Date.now()
+              });
+
+              const replyText = `🚫 *تم تعديل رسالة من المحادثة*\n\n📱 *المرسل:* ${senderPhone}\n👤 *الاسم:* ${senderName}\n✉ *الرسالة قبل التعديل:* ${oldText}\n📝 *بعد التعديل:* ${newText}\n🕒 *التاريخ:* ${formatDate(now)} — *الساعة:* ${formatTime(now)}\n\n⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
+              
+              await session.sock.sendMessage(remoteJid, {
+                text: replyText,
+                mentions: senderJid ? [senderJid] : []
+              });
+
+              stored.text = newText;
+              session.messageStore.set(storeKey(remoteJid, targetKey.id), stored);
+              console.log(`[${userId}] ✏️ Encrypted Edit detected: ${targetKey.id}`);
+            }
+            continue;
+          }
+
+          // 2. التعديل القديم (protocolMessage) كاحتياط
+          if (msg.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
+            const p = msg.message.protocolMessage;
+            const remoteJid = p.key?.remoteJid || msg.key.remoteJid;
+            const originalId = p.key?.id;
+            const stored = session.messageStore.get(storeKey(remoteJid, originalId));
+            const newText = extractText(p.editedMessage?.message);
+
+            if (newText && stored) {
+              const senderName = stored.senderName || 'غير معروف';
+              const senderPhone = stored.senderPhone || '';
+              const senderJid = stored.senderJid;
+              const oldText = stored.text || '(الرسالة الأصلية غير متوفرة)';
+              const now = new Date();
+
+              session.addAlert({
+                id: `${originalId}_edit_${Date.now()}`,
+                type: 'EDITED',
+                sender: `${senderName} • ${senderPhone}`,
+                messageText: `من: ${oldText}\nإلى: ${newText}`,
+                timeText: formatTime(now),
+                remoteJid,
+                timestamp: Date.now()
+              });
+
+              const replyText = `🚫 *تم تعديل رسالة من المحادثة*\n\n📱 *المرسل:* ${senderPhone}\n👤 *الاسم:* ${senderName}\n✉ *الرسالة قبل التعديل:* ${oldText}\n📝 *بعد التعديل:* ${newText}\n🕒 *التاريخ:* ${formatDate(now)} — *الساعة:* ${formatTime(now)}\n\n⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
+              
+              await session.sock.sendMessage(remoteJid, {
+                text: replyText,
+                mentions: senderJid ? [senderJid] : []
+              });
+
+              stored.text = newText;
+              session.messageStore.set(storeKey(remoteJid, originalId), stored);
+            }
+            continue;
+          }
+
+          // 3. استقبال الرسائل العادية وتخزينها
+          if (msg.key.fromMe || !msg.message) continue;
+          const text = extractText(msg.message);
+          const isImage = !!msg.message.imageMessage;
+          const isVideo = !!msg.message.videoMessage;
+          const isAudio = !!msg.message.audioMessage;
+          if (!text && !isImage && !isVideo && !isAudio) continue;
+
+          const { jid, phone, name, isGroup, remoteJid } = getSenderInfo(msg);
+          const timestamp = (msg.messageTimestamp || Date.now() / 1000) * 1000;
+          let mediaPath = null; let mediaType = '';
+
+          if (isImage || isVideo || isAudio) {
+            try {
+              const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: session.sock.updateMediaMessage });
+              const mime = msg.message.imageMessage?.mimetype || msg.message.videoMessage?.mimetype || msg.message.audioMessage?.mimetype || 'application/octet-stream';
+              let ext = '.bin';
+              if (mime.includes('jpeg')) ext = '.jpg'; else if (mime.includes('png')) ext = '.png'; else if (mime.includes('mp4')) ext = '.mp4'; else if (mime.includes('ogg')) ext = '.ogg';
+              if (isImage) { mediaType = 'image'; mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`); }
+              else if (isVideo) { mediaType = 'video'; mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`); }
+              else if (isAudio) { mediaType = 'audio'; mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`); }
+              if (mediaPath) fs.writeFileSync(mediaPath, buffer);
+            } catch (err) {}
+          }
+
+          session.messageStore.set(storeKey(remoteJid, msg.key.id), {
+            text: text || (isImage ? 'صورة' : isVideo ? 'فيديو' : isAudio ? 'تسجيل صوتي' : 'ملف'),
+            mediaType, mediaPath, senderJid: jid, senderPhone: phone, senderName: name, isGroup, remoteJid, timestamp,
+            rawMessage: msg.message,
+            messageSecret: msg.message.messageContextInfo?.messageSecret || null // 🔑 تخزين المفتاح لفك تشفير التعديل
+          });
+
+        } catch (e) {
+          console.error(`[${userId}] upsert handler error:`, e.message);
         }
-
-        session.messageStore.set(storeKey(remoteJid, msg.key.id), {
-          text: text || (isImage ? 'صورة' : isVideo ? 'فيديو' : isAudio ? 'تسجيل صوتي' : 'ملف'),
-          mediaType, mediaPath, senderJid: jid, senderPhone: phone, senderName: name, isGroup, remoteJid, timestamp,
-          rawMessage: msg.message
-        });
       }
     });
 
-    // استقبال التحديثات (حذف / تعديل)
+    // ==========================================
+    // استقبال التحديثات (حذف + تعديل قديم)
+    // ==========================================
     session.sock.ev.on('messages.update', async (updates) => {
       for (const update of updates) {
         const { key, update: upd } = update;
@@ -259,7 +354,7 @@ async function connectUserWhatsApp(userId) {
           session.messageStore.delete(storeKey(remoteJid, id));
         }
 
-        // 2. التعديل
+        // 2. تعديل قديم (protocolMessage)
         let newText = null;
         if (upd.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) newText = extractText(upd.message.protocolMessage.editedMessage?.message);
         else if (upd.message?.editedMessage) newText = extractText(upd.message.editedMessage.message) || extractText(upd.message.editedMessage);
@@ -353,5 +448,5 @@ app.get('/qr', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`🚀 NOVENT V21 SaaS listening on port ${PORT}`);
+  console.log(`🚀 NOVENT V22 SaaS listening on port ${PORT}`);
 });
