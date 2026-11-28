@@ -3,7 +3,6 @@
 // ✅ Baileys 6.x + MongoDB Auth State (survives restarts)
 // ✅ Env-only secrets + rate limiting + graceful shutdown
 // ============================================================
-require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const mongoose = require('mongoose');
