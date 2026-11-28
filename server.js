@@ -1,6 +1,8 @@
 // ============================================================
-// NOVENT Server V17 FINAL — Sender Name + Deleted Text + Edit Fix
-// ⚠️ users collection آمنة — يُحذف فقط sessions التالفة
+// NOVENT Server V18 FINAL — Secure & Stable Edition
+// ✅ Uses official @whiskeysockets/baileys (SAFE)
+// ✅ baileys-antiban for LID/PN Bad MAC mitigation
+// ⚠️ users collection is NEVER touched
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -20,8 +22,8 @@ const {
   initAuthCreds,
   BufferJSON,
   proto,
-  getContentType,
-} = require('@trashcore/baileys');
+} = require('@whiskeysockets/baileys');
+const { wrapSocket } = require('baileys-antiban'); // ✅ LID/PN mitigation
 const { Boom } = require('@hapi/boom');
 
 const app = express();
@@ -53,7 +55,7 @@ const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_novent_key_2050';
 if (!fs.existsSync(MEDIA_DIR)) fs.mkdirSync(MEDIA_DIR, { recursive: true });
 
 // ============================================================
-// 1. Database & Models
+// 1. Database & Models (users collection is PROTECTED)
 // ============================================================
 mongoose.connect(MONGO_URI)
   .then(() => console.log('✅ MongoDB Connected!'))
@@ -139,7 +141,7 @@ class UserSession {
     this.status = 'disconnected';
     this.linkedPhone = null;
     this.alerts = [];
-    this.messageStore = new Map(); // يخزن الرسائل الأصلية للنص المحذوف واسم المرسل
+    this.messageStore = new Map();
     this.processedEvents = new Set();
     this.reconnectAttempts = 0;
     this.isConnecting = false;
@@ -186,7 +188,6 @@ function getSenderInfo(msg) {
   const isGroup = remoteJid.endsWith('@g.us');
   const senderJid = isGroup ? msg.key.participant : remoteJid;
   const phone = (senderJid || '').split('@')[0].split(':')[0] || 'unknown';
-  // ✅ pushName متوفر فقط في messages.upsert — نخزنه مع الرسالة
   const name = msg.pushName || (isGroup ? `عضو (${phone})` : phone);
   return { jid: senderJid, phone, name, isGroup, remoteJid };
 }
@@ -195,14 +196,12 @@ function formatDate(date) { return date.toISOString().split('T')[0]; }
 function formatTime(date) { return date.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', hour12: true }); }
 
 function extractEditText(upd) {
-  // ✅ دعم جميع أشكال التعديل (protocolMessage / editedMessage / secretEncryptedMessage بعد فك التشفير)
   if (upd.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
     return extractText(upd.message.protocolMessage.editedMessage);
   }
   if (upd.message?.editedMessage) {
     return extractText(upd.message.editedMessage.message) || extractText(upd.message.editedMessage);
   }
-  // ✅ التعديلات الجديدة قد تصل كـ secretEncryptedMessage (بعد فك التشفير في Baileys المحدث)
   if (upd.message?.secretEncryptedMessage?.secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT) {
     return extractText(upd.message.secretEncryptedMessage.editedMessage);
   }
@@ -244,12 +243,11 @@ async function handleEdit(session, { remoteJid, originalId, key, newText, stored
   const sock = session.sock;
   const senderJid = pickSenderJid(session, stored, key, hint);
   const senderPhone = (senderJid || '').split('@')[0].split(':')[0] || 'غير معروف';
-  // ✅ استخدام senderName المخزن (من pushName الأصلي) — لأن msg.pushName غير متوفر في messages.update
   const senderName = stored?.senderName || senderPhone;
   const oldText = stored?.text || '(الرسالة الأصلية غير متوفرة)';
   const now = new Date();
 
-  console.log(`\n[${session.userId}] 🚀 حدث تعديل رسالة! المرسل: ${senderName} (${senderPhone})`);
+  console.log(`\n[${session.userId}] 🚀 Edit event. Sender: ${senderName} (${senderPhone})`);
 
   session.addAlert({
     id: `${originalId}_edit_${Date.now()}`, type: 'EDITED', sender: `${senderName} • ${senderPhone}`,
@@ -267,10 +265,10 @@ async function handleEdit(session, { remoteJid, originalId, key, newText, stored
       `⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
     try {
       await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
-      console.log(`[${session.userId}] ✅ تم إرسال الرد على التعديل بنجاح!`);
+      console.log(`[${session.userId}] ✅ Edit reply sent.`);
     } catch (e) {
       try { await sock.sendMessage(remoteJid, { text: replyText }); } catch (e2) {
-        console.error(`[${session.userId}] ❌ فشل الإرسال تماماً!`, e2.message);
+        console.error(`[${session.userId}] ❌ Edit reply failed:`, e2.message);
       }
     }
   }
@@ -281,13 +279,11 @@ async function handleRevoke(session, { remoteJid, originalId, key, stored, hint 
   const sock = session.sock;
   const senderJid = pickSenderJid(session, stored, key, hint);
   const senderPhone = (senderJid || '').split('@')[0].split(':')[0] || 'غير معروف';
-  // ✅ استخدام senderName المخزن — الحل الأساسي لاسم المرسل في الحذف
   const senderName = stored?.senderName || senderPhone;
   const now = new Date();
 
-  // ✅ النص المحذوف يُجلب من messageStore (مخزن مسبقًا عند arrival الرسالة الأصلية)
   const originalText = stored?.text || null;
-  console.log(`\n[${session.userId}] 🚀 حدث حذف رسالة! المرسل: ${senderName} | النص: ${originalText || '(غير مخزن)'}`);
+  console.log(`\n[${session.userId}] 🚀 Revoke event. Sender: ${senderName} | Text: ${originalText || '(not stored)'}`);
 
   let mediaLabel = originalText || '(النص الأصلي غير متوفر)';
   if (stored?.mediaType === 'image') mediaLabel = '📷 صورة (مرفقة بالأسفل)';
@@ -324,10 +320,10 @@ async function handleRevoke(session, { remoteJid, originalId, key, stored, hint 
       } else {
         await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
       }
-      console.log(`[${session.userId}] ✅ تم إرسال الرد على الحذف بنجاح!`);
+      console.log(`[${session.userId}] ✅ Revoke reply sent.`);
     } catch (e) {
       try { await sock.sendMessage(remoteJid, { text: replyText }); } catch (e2) {
-        console.error(`[${session.userId}] ❌ فشل الإرسال تماماً!`, e2.message);
+        console.error(`[${session.userId}] ❌ Revoke reply failed:`, e2.message);
       }
     }
   }
@@ -336,7 +332,7 @@ async function handleRevoke(session, { remoteJid, originalId, key, stored, hint 
 }
 
 // ============================================================
-// 6. Per-User WhatsApp Connection
+// 6. Per-User WhatsApp Connection (with antiban mitigation)
 // ============================================================
 async function connectUserWhatsApp(userId) {
   const session = getUserSession(userId);
@@ -355,7 +351,7 @@ async function connectUserWhatsApp(userId) {
     let version = [2, 3000, 1015901307];
     try { version = (await fetchLatestBaileysVersion()).version; } catch {}
 
-    const sock = makeWASocket({
+    const rawSock = makeWASocket({
       version,
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
       printQRInTerminal: false,
@@ -364,7 +360,6 @@ async function connectUserWhatsApp(userId) {
       generateHighQualityLinkPreview: false,
       syncFullHistory: false,
       markOnlineOnConnect: false,
-      // ✅ getMessage: يعيد messageSecret والرسالة الأصلية لفك تشفير التعديلات (secretEncryptedMessage)
       getMessage: async (key) => {
         const stored = session.messageStore.get(storeKey(key.remoteJid, key.id));
         if (stored) {
@@ -373,9 +368,18 @@ async function connectUserWhatsApp(userId) {
             messageSecret: stored.messageSecret || undefined,
           };
         }
-        return { conversation: '' };
+        return null;
       },
     });
+
+    // ✅ Apply baileys-antiban middleware to mitigate LID/PN Bad MAC
+    const sock = wrapSocket(rawSock, {
+      jidCanonicalizer: {
+        enabled: true,
+        canonicalizeOutbound: true,
+      },
+    });
+
     session.sock = sock;
 
     sock.ev.on('creds.update', saveCreds);
@@ -401,7 +405,7 @@ async function connectUserWhatsApp(userId) {
         ];
 
         if (terminalCodes.includes(statusCode)) {
-          console.log(`[${userId}] 🔒 Terminal disconnect (${statusCode}). Deleting corrupted session (users SAFE)...`);
+          console.log(`[${userId}] 🔒 Terminal disconnect. Clearing corrupted session (users SAFE).`);
           session.status = 'needs_reauth';
           Session.deleteMany({ _id: { $regex: `^u:${userId}:` } }).catch(() => {});
           User.findByIdAndUpdate(userId, { linkedPhone: null }).catch(() => {});
@@ -418,7 +422,7 @@ async function connectUserWhatsApp(userId) {
     });
 
     // ============================================================
-    // messages.upsert — تخزين الرسائل الأصلية + معالجة التعديلات والحذف
+    // messages.upsert
     // ============================================================
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify' && type !== 'append') return;
@@ -426,16 +430,13 @@ async function connectUserWhatsApp(userId) {
         try {
           if (!msg.message) continue;
 
-          // ✅ معالجة protocolMessage (تعديل/حذف) مع التأكد من تخزين الرسالة الأصلية أولاً
           if (msg.message.protocolMessage) {
             const p = msg.message.protocolMessage;
             const remoteJid = p.key?.remoteJid || msg.key.remoteJid;
             const originalId = p.key?.id;
             if (!originalId) continue;
 
-            // محاولة جلب الرسالة الأصلية من المخزن (إن كانت مخزنة مسبقًا)
             let stored = session.messageStore.get(storeKey(remoteJid, originalId));
-            // ✅ إذا لم تكن مخزنة، نحاول جلبها من getMessage (بعد فك التشفير)
             if (!stored) {
               try {
                 const fetched = await sock.getMessage({ remoteJid, id: originalId });
@@ -462,7 +463,6 @@ async function connectUserWhatsApp(userId) {
             continue;
           }
 
-          // ✅ معالجة التعديلات التي تصل كـ editedMessage مباشرة
           if (msg.message.editedMessage) {
             const remoteJid = msg.key.remoteJid;
             const originalId = msg.key.id;
@@ -474,7 +474,6 @@ async function connectUserWhatsApp(userId) {
             continue;
           }
 
-          // ✅ معالجة التعديلات التي تصل كـ secretEncryptedMessage (الإصدارات الحديثة)
           if (msg.message.secretEncryptedMessage?.secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT) {
             const remoteJid = msg.key.remoteJid;
             const originalId = msg.key.id;
@@ -514,11 +513,10 @@ async function connectUserWhatsApp(userId) {
             } catch {}
           }
 
-          // ✅ تخزين الرسالة الأصلية مع senderName (pushName) و messageSecret
           session.messageStore.set(storeKey(remoteJid, msg.key.id), {
             text: text || (isImage ? 'صورة' : isVideo ? 'فيديو' : isAudio ? 'تسجيل صوتي' : 'ملف'),
             mediaType, mediaPath, senderJid: jid, senderPhone: phone, senderName: name, isGroup, remoteJid, timestamp,
-            messageSecret: msg.message.messageSecret || null, // ✅ مطلوب لفك تشفير secretEncryptedMessage
+            messageSecret: msg.message.messageSecret || null,
           });
 
           if (session.messageStore.size > 1000) {
@@ -528,26 +526,25 @@ async function connectUserWhatsApp(userId) {
             session.messageStore.delete(oldestKey);
           }
         } catch (e) {
-          console.error(`[${userId}] message handler error:`, e.message);
+          // ✅ Silently ignore Bad MAC / MessageCounterError (antiban handles retries)
+          if (!e.message?.includes('Bad MAC') && !e.message?.includes('MessageCounterError')) {
+            console.error(`[${userId}] message handler error:`, e.message);
+          }
         }
       }
     });
 
     // ============================================================
-    // messages.update — معالجة التعديلات والحذف (مع دعم LID)
+    // messages.update
     // ============================================================
     sock.ev.on('messages.update', async (updates) => {
       for (const { key, update: upd } of updates) {
         try {
           if (!key || !upd) continue;
 
-          // ✅ في وضع LID، key.id قد يكون فارغًا — نحاول جلب المعرف من update
           const remoteJid = upd.message?.protocolMessage?.key?.remoteJid || key.remoteJid;
           const originalId = upd.message?.protocolMessage?.key?.id || key.id || upd.key?.id;
-          if (!originalId) {
-            console.log(`[${userId}] ⚠️ update بدون originalId — تخطي (وضع LID)`);
-            continue;
-          }
+          if (!originalId) continue;
 
           const stored = session.messageStore.get(storeKey(remoteJid, originalId));
           const hint = key.participant || key.remoteJid;
@@ -568,7 +565,9 @@ async function connectUserWhatsApp(userId) {
             }
           }
         } catch (e) {
-          console.error(`[${userId}] update handler error:`, e.message);
+          if (!e.message?.includes('Bad MAC') && !e.message?.includes('MessageCounterError')) {
+            console.error(`[${userId}] update handler error:`, e.message);
+          }
         }
       }
     });
@@ -873,7 +872,7 @@ process.on('unhandledRejection', (err) => {
 });
 
 app.listen(PORT, async () => {
-  console.log(`🚀 NOVENT V17 Server listening on port ${PORT}`);
+  console.log(`🚀 NOVENT V18 Server listening on port ${PORT}`);
   console.log(`📦 users collection: PROTECTED`);
   console.log(`🔑 sessions collection: corrupted Baileys keys only`);
   try {
