@@ -1,7 +1,7 @@
 // ============================================================
-// NOVENT Server V18 FINAL — Secure & Stable Edition
+// NOVENT Server V19 FINAL — Secure & Stable Edition
 // ✅ Uses official @whiskeysockets/baileys (SAFE)
-// ✅ baileys-antiban for LID/PN Bad MAC mitigation
+// ✅ baileys-antiban (v3 Flat Config) for LID/PN Bad MAC mitigation
 // ⚠️ users collection is NEVER touched
 // ============================================================
 const express = require('express');
@@ -372,12 +372,9 @@ async function connectUserWhatsApp(userId) {
       },
     });
 
-    // ✅ Apply baileys-antiban middleware to mitigate LID/PN Bad MAC
+    // ✅ FIXED: Apply baileys-antiban flat config (v3) to solve circuitBreaker error
     const sock = wrapSocket(rawSock, {
-      jidCanonicalizer: {
-        enabled: true,
-        canonicalizeOutbound: true,
-      },
+      jidCanonicalizer: true,
     });
 
     session.sock = sock;
@@ -526,7 +523,6 @@ async function connectUserWhatsApp(userId) {
             session.messageStore.delete(oldestKey);
           }
         } catch (e) {
-          // ✅ Silently ignore Bad MAC / MessageCounterError (antiban handles retries)
           if (!e.message?.includes('Bad MAC') && !e.message?.includes('MessageCounterError')) {
             console.error(`[${userId}] message handler error:`, e.message);
           }
@@ -872,7 +868,7 @@ process.on('unhandledRejection', (err) => {
 });
 
 app.listen(PORT, async () => {
-  console.log(`🚀 NOVENT V18 Server listening on port ${PORT}`);
+  console.log(`🚀 NOVENT V19 Server listening on port ${PORT}`);
   console.log(`📦 users collection: PROTECTED`);
   console.log(`🔑 sessions collection: corrupted Baileys keys only`);
   try {
