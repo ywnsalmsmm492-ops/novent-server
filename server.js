@@ -28,7 +28,7 @@ app.use(cors());
 app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
-const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_novent_key_2050';
+const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_novent_[key_2050';
 const MONGO_URI = process.env.MONGO_URI || 'ضع_رابط_قاعدة_البيانات_هنا';
 
 const MEDIA_DIR = process.env.MEDIA_DIR || path.join(__dirname, 'novent_media');
@@ -446,7 +446,67 @@ app.get('/qr', async (req, res) => {
     `);
   } catch (e) { res.status(401).send('توكن غير صالح'); }
 });
+// ==========================================
+// 6. مسارات الإدارة (Admin Routes)
+// ==========================================
+const isAdmin = (req, res, next) => {
+  const h = req.headers.authorization;
+  if (!h || !h.startsWith('Bearer ')) return res.status(401).json({ message: 'غير مصرح' });
+  try {
+    const d = jwt.verify(h.split(' ')[1], JWT_SECRET);
+    if (d.role !== 'admin') return res.status(403).json({ message: 'صلاحيات المدير مطلوبة' });
+    req.user = d; next();
+  } catch { res.status(401).json({ message: 'توكن غير صالح' }); }
+};
 
+// تسجيل دخول المدير (استخدم هذا في لوحة التحكم)
+app.post('/api/admin/login', (req, res) => {
+  const { username, password } = req.body;
+  if (username === 'admin' && password === 'admin123') {
+    const token = jwt.sign({ role: 'admin', username }, JWT_SECRET, { expiresIn: '7d' });
+    return res.json({ success: true, token });
+  }
+  return res.status(401).json({ message: 'بيانات الدخول غير صحيحة' });
+});
+
+// تجديد اشتراك مستخدم
+app.post('/api/admin/renew', isAdmin, async (req, res) => {
+  try {
+    const { phone, days } = req.body;
+    const user = await User.findOne({ phone });
+    if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
+    
+    // حساب التاريخ الجديد
+    let newDate = new Date();
+    if (user.subscriptionEndDate && user.subscriptionEndDate > new Date()) {
+      newDate = new Date(user.subscriptionEndDate);
+    }
+    newDate.setDate(newDate.getDate() + parseInt(days));
+    
+    user.subscriptionEndDate = newDate;
+    await user.save();
+    
+    // إرسال إشعار للمستخدم عبر الواتساب (إذا كان متصلاً)
+    const session = getUserSession(String(user._id));
+    if (session && session.sock && session.status === 'connected') {
+      try {
+        await session.sock.sendMessage(`${user.phone}@s.whatsapp.net`, {
+          text: `🎉 *تم تجديد اشتراكك بنجاح*\n\nشكراً لك! تم إضافة *${days}* يوماً إلى حسابك.\nتاريخ الانتهاء الجديد: *${newDate.toISOString().split('T')[0]}*`
+        });
+      } catch (e) {}
+    }
+    
+    res.json({ success: true, message: `تم تجديد ${days} يوم للمستخدم ${phone}`, newDate });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// جلب قائمة المستخدمين
+app.get('/api/admin/users', isAdmin, async (req, res) => {
+  const users = await User.find({}, '-password').sort({ createdAt: -1 });
+  res.json(users);
+});
 app.listen(PORT, () => {
   console.log(`🚀 NOVENT V22 SaaS listening on port ${PORT}`);
 });
