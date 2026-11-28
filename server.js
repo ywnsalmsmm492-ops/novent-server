@@ -1,5 +1,5 @@
 // ============================================================
-// NOVENT Server V11 — Multi-Tenant SaaS (Fixed Edit & Performance)
+// NOVENT Server V12 — Multi-Tenant SaaS (Fixed Edit Replies & Mentions)
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -186,7 +186,7 @@ function extractEditText(upd) {
   return null;
 }
 
-// 🔥 إصلاح المنشن (إزالة معرف الجهاز حتى لا يرفض واتساب الرسالة)
+// 🔥 إصلاح جذري للمنشن (حل مشكلة التعديل الذي لا يرد)
 function pickSenderJid(session, stored, key, hint) {
   const isGroup = (key?.remoteJid || '').endsWith('@g.us');
   let jid = null;
@@ -196,7 +196,11 @@ function pickSenderJid(session, stored, key, hint) {
   else jid = isGroup ? key?.participant : key?.remoteJid;
   
   if (!jid) return null;
-  return jid.split(':')[0] + '@s.whatsapp.net'; // مسح أي إضافات
+  
+  // إزالة أي إضافات والحفاظ على الامتداد الأصلي (سواء s.whatsapp.net أو lid)
+  const server = jid.includes('@') ? jid.split('@')[1] : 's.whatsapp.net';
+  const userPart = jid.split('@')[0].split(':')[0];
+  return `${userPart}@${server}`;
 }
 
 // 5. Edit / Revoke Handlers
@@ -214,17 +218,23 @@ async function handleEdit(session, { remoteJid, originalId, key, newText, stored
   });
 
   if (session.status === 'connected' && sock?.sendMessage && session.canReply(`edit:${remoteJid}:${originalId}`)) {
+    const replyText =
+      `🚫 *تم تعديل رسالة من المحادثة*\n\n` +
+      `📱 *المرسل:* ${senderPhone}\n` +
+      `👤 *الاسم:* ${senderName}\n` +
+      `✉ *قبل التعديل:* ${oldText}\n` +
+      `📝 *بعد التعديل:* ${newText}\n` +
+      `🕒 *التاريخ:* ${formatDate(now)} — *الساعة:* ${formatTime(now)}\n\n` +
+      `⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
+      
     try {
-      const replyText =
-        `🚫 *تم تعديل رسالة من المحادثة*\n\n` +
-        `📱 *المرسل:* ${senderPhone}\n` +
-        `👤 *الاسم:* ${senderName}\n` +
-        `✉ *قبل التعديل:* ${oldText}\n` +
-        `📝 *بعد التعديل:* ${newText}\n` +
-        `🕒 *التاريخ:* ${formatDate(now)} — *الساعة:* ${formatTime(now)}\n\n` +
-        `⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
+      // محاولة 1: الإرسال مع منشن
       await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
-    } catch (e) { console.error(`[${session.userId}] Edit reply failed:`, e.message); }
+    } catch (e) {
+      console.error(`[${session.userId}] Edit reply with mention failed, trying without mention:`, e.message);
+      // محاولة 2: الإرسال بدون منشن (لضمان وصول الرد)
+      try { await sock.sendMessage(remoteJid, { text: replyText }); } catch (e2) { console.error(`[${session.userId}] Edit reply failed entirely:`, e2.message); }
+    }
   }
 
   if (stored) { stored.text = newText; session.messageStore.set(storeKey(remoteJid, originalId), stored); }
@@ -250,15 +260,15 @@ async function handleRevoke(session, { remoteJid, originalId, key, stored, hint 
   });
 
   if (session.status === 'connected' && sock?.sendMessage && session.canReply(`revoke:${remoteJid}:${originalId}`)) {
-    try {
-      const replyText =
-        `❌ *تم حذف رسالة من المحادثة*\n\n` +
-        `📱 *المرسل:* ${senderPhone}\n` +
-        `👤 *الاسم:* ${senderName}\n` +
-        `✉ *الرسالة قبل الحذف:* ${mediaLabel}\n` +
-        `🕒 *التاريخ:* ${formatDate(now)} — *الساعة:* ${formatTime(now)}\n\n` +
-        `⚠ *يرجى عدم حذف أي رسالة*`;
+    const replyText =
+      `❌ *تم حذف رسالة من المحادثة*\n\n` +
+      `📱 *المرسل:* ${senderPhone}\n` +
+      `👤 *الاسم:* ${senderName}\n` +
+      `✉ *الرسالة قبل الحذف:* ${mediaLabel}\n` +
+      `🕒 *التاريخ:* ${formatDate(now)} — *الساعة:* ${formatTime(now)}\n\n` +
+      `⚠ *يرجى عدم حذف أي رسالة*`;
 
+    try {
       if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) {
         if (stored.mediaType === 'image') {
           await sock.sendMessage(remoteJid, { image: { url: stored.mediaPath }, caption: replyText, mentions: senderJid ? [senderJid] : [] });
@@ -273,7 +283,10 @@ async function handleRevoke(session, { remoteJid, originalId, key, stored, hint 
       } else {
         await sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
       }
-    } catch (e) { console.error(`[${session.userId}] Revoke reply failed:`, e.message); }
+    } catch (e) { 
+      console.error(`[${session.userId}] Revoke reply failed:`, e.message); 
+      try { await sock.sendMessage(remoteJid, { text: replyText }); } catch {}
+    }
   }
 
   if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) { try { await fs.promises.unlink(stored.mediaPath); } catch {} }
@@ -395,7 +408,6 @@ async function connectUserWhatsApp(userId) {
             else if (isAudio) mediaType = 'audio'; else if (isDocument) mediaType = 'document';
             else if (isSticker) mediaType = 'sticker';
             
-            // 🔥 إصلاح التجمد: استخدام أوامر غير متزامنة
             await fs.promises.writeFile(mediaPath, buffer); 
           } catch {}
         }
