@@ -1,5 +1,5 @@
 // ============================================================
-// NOVENT Server V25.4 — (QR Fix Final)
+// NOVENT Server V25.5 — (Android Fix)
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -186,7 +186,6 @@ const WA_REASON_MAP = {
   503: 'خوادم واتساب مشغولة — أعد المحاولة بعد دقيقة',
 };
 
-// ← Fallback حديث معروف (أحدث من 2.3000 بكثير)
 const FALLBACK_VERSION = [2, 3000, 1053266544];
 
 async function resolveLatestVersion() {
@@ -237,7 +236,6 @@ async function connectUserWhatsApp(userId) {
       new Promise((_, rej) => setTimeout(() => rej(new Error('MongoDB auth state timeout (10s)')), 10000))
     ]);
 
-    // ✅ جلب أحدث إصدار — لا شروط رفض بعد الآن
     const version = await resolveLatestVersion();
 
     session.sock = makeWASocket({
@@ -403,12 +401,15 @@ async function connectUserWhatsApp(userId) {
 app.post('/api/user/connect', isUser, (req, res) => {
   const s = getUserSession(req.user.id);
   if (s.status === 'connected') return res.json({ success: true, status: 'connected' });
+  
+  // ✅ التعديل الأول: إذا كان الباركود معروضاً، لا تقم بإعادة التوليد (يمنع إلغاء الباركود عند تصغير التطبيق)
+  if (s.status === 'awaiting_scan') return res.json({ success: true, status: 'awaiting_scan' });
+  
   if (s.isConnecting) return res.json({ success: true, status: 'connecting' });
   connectUserWhatsApp(req.user.id).catch(console.error);
   res.json({ success: true, status: 'connecting' });
 });
 
-// ← مسار يدوي لمسح بيانات الاعتماد المعلّقة (حل بديل إذا تعطل QR)
 app.post('/api/user/logout', isUser, async (req, res) => {
   const userId = req.user.id;
   const s = getUserSession(userId);
@@ -439,7 +440,6 @@ app.get('/api/qr/status', async (req, res) => {
     const d = jwt.verify(token, JWT_SECRET);
     const s = getUserSession(d.id);
 
-    // ← مهلة أطول (90 ثانية) لتفادي الإلغاء قبل ظهور QR
     if (s.status === 'connecting' && s.startTime && (Date.now() - s.startTime > 90000)) {
       s.status = 'failed';
       s.isConnecting = false;
@@ -541,6 +541,10 @@ app.get('/qr', (req, res) => {
               token = data.token;
               localStorage.setItem('novent_token', token);
               history.replaceState(null, '', '?token=' + token);
+              
+              // ✅ التعديل الثاني: إرسال التوكن إلى تطبيق الأندرويد
+              if (window.AndroidApp) window.AndroidApp.saveToken(token);
+
               showQR();
             } else {
               err.textContent = data.message || 'خطأ في الدخول';
@@ -597,9 +601,19 @@ app.get('/qr', (req, res) => {
 
         if (!token) {
           const saved = localStorage.getItem('novent_token');
-          if (saved) { token = saved; history.replaceState(null, '', '?token=' + token); showQR(); }
+          if (saved) { 
+            token = saved; 
+            history.replaceState(null, '', '?token=' + token); 
+            // ✅ التعديل الثالث: إرسال التوكن المحفوظ إلى الأندرويد
+            if (window.AndroidApp) window.AndroidApp.saveToken(token);
+            showQR(); 
+          }
           else showLogin();
-        } else showQR();
+        } else {
+          // ✅ التعديل الرابع: إرسال التوكن الموجود في الرابط إلى الأندرويد
+          if (window.AndroidApp) window.AndroidApp.saveToken(token);
+          showQR();
+        }
       </script>
     </body>
     </html>
@@ -687,6 +701,6 @@ app.get('/api/debug/session', isUser, (req, res) => {
 app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
 
 app.listen(PORT, () => {
-  console.log('🚀 NOVENT V25.4 on :' + PORT);
+  console.log('🚀 NOVENT V25.5 on :' + PORT);
   console.log('   Node:', process.version, '| Baileys:', require('@whiskeysockets/baileys/package.json').version);
 });
