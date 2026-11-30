@@ -1,9 +1,9 @@
 // ============================================================
-// NOVENT Server V25.11 — Ultimate Stable Version
-// ✅ Fixed: 500 Bad Session Loop (Initial Connection Block)
-// ✅ Fixed: Auto-clears bad sessions from MongoDB on startup
-// ✅ Fixed: Browser changed to Ubuntu/Chrome for stability
-// ✅ All features preserved
+// NOVENT Server V25.11.1 — Stable & Fixed for Render
+// ✅ Fixed: Cannot overwrite `BaileysAuth` model once compiled
+// ✅ Auto-clears bad sessions from MongoDB on startup
+// ✅ Prevents 500 Bad Session loop (Initial Connection Block)
+// ✅ Browser changed to Ubuntu/Chrome for stability
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -88,12 +88,15 @@ const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, message: {
 app.use('/api/', rateLimit({ windowMs: 60 * 1000, limit: 180 }));
 
 // ============ DB ============
-// ✅ التعديل 1: مسح الجلسات التالفة تلقائياً عند تشغيل السيرفر
+// ✅ تعريف النموذج أولاً قبل استخدامه في أي مكان
+const baileysAuthSchema = new mongoose.Schema({ _id: String, data: mongoose.Schema.Types.Mixed }, { timestamps: true });
+const BaileysAuth = mongoose.model('BaileysAuth', baileysAuthSchema);
+
+// ✅ الآن يمكن استخدامه داخل .then() بدون إعادة تعريف
 mongoose.connect(MONGO_URI)
   .then(async () => {
     console.log('✅ MongoDB connected');
-    const BaileysAuthTemp = mongoose.model('BaileysAuth', new mongoose.Schema({ _id: String, data: mongoose.Schema.Types.Mixed }));
-    await BaileysAuthTemp.deleteMany({});
+    await BaileysAuth.deleteMany({});
     console.log('🧹 تم مسح الجلسات القديمة تلقائياً من قاعدة البيانات');
   })
   .catch(err => { console.error('❌ MongoDB error:', err.message); process.exit(1); });
@@ -108,9 +111,6 @@ const userSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now },
 });
 const User = mongoose.model('User', userSchema);
-
-const baileysAuthSchema = new mongoose.Schema({ _id: String, data: mongoose.Schema.Types.Mixed }, { timestamps: true });
-const BaileysAuth = mongoose.model('BaileysAuth', baileysAuthSchema);
 
 // ============ HELPERS ============
 const formatDate = d => d.toISOString().split('T')[0];
@@ -203,7 +203,7 @@ class UserSession {
     this.linkedPhone = null; this.alerts = []; this.messageStore = new Map();
     this.isConnecting = false; this.error = null; this.startTime = null;
     this.retryCount = 0; this.lastCloseCode = null; this.restartTimer = null;
-    this.isInitialConnection = false; // ✅ التعديل 2
+    this.isInitialConnection = false;
   }
   addAlert(a) { this.alerts.unshift(a); if (this.alerts.length > 100) this.alerts.pop(); }
 }
@@ -265,13 +265,11 @@ async function resolveLatestVersion() {
   return cachedVersion;
 }
 
-// ✅ التعديل 3: استقبال isReconnect
 async function connectUserWhatsApp(userId, isReconnect = false) {
   const session = getUserSession(userId);
   if (session.isConnecting || session.status === 'connected') return;
   if (session.restartTimer) { clearTimeout(session.restartTimer); session.restartTimer = null; }
 
-  // ✅ التعديل 4: تعيين حالة الاتصال الأول
   if (!isReconnect) session.isInitialConnection = true;
 
   if (session.sock) {
@@ -296,7 +294,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
       printQRInTerminal: false,
       logger: pino({ level: 'silent' }),
-      browser: Browsers.ubuntu('Chrome'), // ✅ التعديل 5: تغيير المتصفح لمنع الحظر
+      browser: Browsers.ubuntu('Chrome'),
       syncFullHistory: false,
       markOnlineOnConnect: false,
       connectTimeoutMs: 45000,
@@ -319,7 +317,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       }
 
       if (connection === 'open') {
-        session.isInitialConnection = false; // ✅ التعديل 6: إلغاء حالة الاتصال الأول
+        session.isInitialConnection = false;
         session.status = 'connected';
         session.qr = null;
         session.isConnecting = false;
@@ -341,11 +339,10 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           session.restartTimer = null;
         }
 
-        // ✅ التعديل 7: منع إعادة المحاولة في أول اتصال لمنع خطأ 500
         if (session.isInitialConnection && code !== 401 && code !== 403 && code !== 411) {
           console.log(`[WA] Initial connection closed (code ${code}). Waiting for QR scan...`);
           session.status = 'awaiting_scan';
-          return; // يوقف التنفيذ هنا
+          return;
         }
 
         const nextAttempt = (session.retryCount || 0) + 1;
@@ -359,7 +356,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
             const backoffMs = Math.min(3000 * Math.pow(2, nextAttempt - 1), 30000);
             console.log(`[WA] Bad session (500) for ${userId}. Retrying ${nextAttempt}/5 in ${backoffMs}ms...`);
             session.restartTimer = setTimeout(() => {
-              connectUserWhatsApp(userId, true).catch(() => {}); // ✅ تمرير true
+              connectUserWhatsApp(userId, true).catch(() => {});
             }, backoffMs);
           } else {
             session.retryCount = 0;
@@ -376,7 +373,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           session.error = null;
           console.log(`[WA] ${classification.message} for ${userId}. Retrying in ${classification.backoffMs}ms...`);
           session.restartTimer = setTimeout(() => {
-            connectUserWhatsApp(userId, true).catch(() => {}); // ✅ تمرير true
+            connectUserWhatsApp(userId, true).catch(() => {});
           }, classification.backoffMs);
         } else {
           session.retryCount = 0;
@@ -731,5 +728,5 @@ app.get('/api/clear-sessions', isAdmin, async (req, res) => {
 app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
 
 app.listen(PORT, () => {
-  console.log('🚀 NOVENT V25.11 (Stable) running on port ' + PORT);
+  console.log('🚀 NOVENT V25.11.1 running on port ' + PORT);
 });
