@@ -33,6 +33,41 @@ const {
 } = require('@whiskeysockets/baileys');
 const { Boom } = require('@hapi/boom');
 
+const { DisconnectReason } = require('@whiskeysockets/baileys');
+const { Boom } = require('@hapi/boom');
+
+function classifyDisconnect(lastDisconnectError, attempt = 1) {
+  const statusCode =
+    lastDisconnectError instanceof Boom
+      ? lastDisconnectError.output?.statusCode
+      : new Boom(lastDisconnectError)?.output?.statusCode;
+
+  const fatalCodes = new Set([
+    DisconnectReason.loggedOut,
+    DisconnectReason.badSession,
+    DisconnectReason.multideviceMismatch,
+  ].filter((v) => typeof v === 'number'));
+
+  if (statusCode === 401 || fatalCodes.has(statusCode)) {
+    return {
+      shouldReconnect: false,
+      backoffMs: 0,
+      statusCode,
+      message: 'انتهت صلاحية الجلسة أو تم تسجيل الخروج، يلزم مسح QR من جديد',
+    };
+  }
+
+  const baseDelay = Math.min(3000 * Math.pow(1.6, Math.max(0, attempt - 1)), 30000);
+  const jitter = Math.floor(Math.random() * 1000);
+
+  return {
+    shouldReconnect: true,
+    backoffMs: Math.round(baseDelay + jitter),
+    statusCode,
+    message: `انقطاع قابل للاسترداد (كود: ${statusCode || 'غير معروف'})`,
+  };
+}
+
 // ============ ENV ============
 const PORT        = process.env.PORT || 3000;
 const JWT_SECRET  = process.env.JWT_SECRET || 'super_secret_novent_key_2050';
@@ -272,97 +307,55 @@ async function connectUserWhatsApp(userId) {
         console.log(`✅ [${userId}] Connected: ${session.linkedPhone}`);
       }
 
-      if (connection === 'close') {
-        const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
-        session.isConnecting = false;
-        session.qr = null;
-        session.lastCloseCode = code;
+    if (connection === 'close') {
+  const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
+  session.isConnecting = false;
+  session.qr = null;
+  session.lastCloseCode = code;
 
-       // 1) 500 (badSession) — transient in many cases, use exponential backoff
-if (code === 500) {
-  session.error = null;
-  if (session.retryCount < 5) { // زيادة عدد المحاولات إلى 5
-    session.retryCount++;
+  if (session.restartTimer) {
+    clearTimeout(session.restartTimer);
+    session.restartTimer = null;
+  }
+
+  const nextAttempt = (session.retryCount || 0) + 1;
+  const classification = classifyDisconnect(lastDisconnect?.error, nextAttempt);
+
+  // معالجة خاصة لكود 500 بحد أقصى 5 محاولات
+  if (code === 500) {
+    session.error = null;
+    if (nextAttempt <= 5) {
+      session.retryCount = nextAttempt;
+      session.status = 'connecting';
+      const backoffMs = Math.min(3000 * Math.pow(2, nextAttempt - 1), 30000);
+      console.log(`[WA] Bad session (500) for ${userId}. Retrying ${nextAttempt}/5 in ${backoffMs}ms...`);
+      session.restartTimer = setTimeout(() => {
+        connectUserWhatsApp(userId).catch(() => {});
+      }, backoffMs);
+    } else {
+      session.retryCount = 0;
+      session.status = 'needs_reauth';
+      session.error = 'جلسة تالفة (500) بعد 5 محاولات — يرجى مسح الجلسة';
+      BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
+    }
+    return;
+  }
+
+  if (classification.shouldReconnect) {
+    session.retryCount = nextAttempt;
     session.status = 'connecting';
-    const backoffMs = Math.min(3000 * Math.pow(2, session.retryCount - 1), 30000); // 3s, 6s, 12s, 24s, 30s
-    console.log(`[WA] Bad session (500) for ${userId}. Retrying ${session.retryCount}/5 in ${backoffMs}ms...`);
-    session.restartTimer = setTimeout(() => connectUserWhatsApp(userId).catch(() => {}), backoffMs);
+    session.error = null;
+    console.log(`[WA] ${classification.message} for ${userId}. Retrying in ${classification.backoffMs}ms...`);
+    session.restartTimer = setTimeout(() => {
+      connectUserWhatsApp(userId).catch(() => {});
+    }, classification.backoffMs);
   } else {
+    session.retryCount = 0;
     session.status = 'needs_reauth';
-    session.error = 'جلسة تالفة (500) بعد 5 محاولات — يرجى مسح الجلسة';
+    session.error = classification.message;
     BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
   }
 }
-
-    // ==========================================
-    // Incoming messages & encrypted edits (upsert)
-    // ==========================================
-    session.sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify') return;
-      for (const msg of messages) {
-        try {
-          // 1. New encrypted edit
-          if (msg.message?.secretEncryptedMessage?.secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT) {
-            const targetKey = msg.message.secretEncryptedMessage.targetMessageKey;
-            if (!targetKey || !targetKey.id) continue;
-            const stored = session.messageStore.get(storeKey(targetKey.remoteJid, targetKey.id));
-            if (!stored || !stored.messageSecret) continue;
-            const newText = extractText(msg.message.secretEncryptedMessage.editedMessage?.message);
-            if (newText) {
-              const now = new Date();
-              session.addAlert({ id: `${targetKey.id}_edit_${Date.now()}`, type: 'EDITED', sender: `${stored.senderName} • ${stored.senderPhone}`, messageText: `من: ${stored.text}\nإلى: ${newText}`, timeText: formatTime(now), timestamp: Date.now() });
-              const replyText = `🚫 *تم تعديل رسالة*\n\n📱 *المرسل:* ${stored.senderPhone}\n✉ *قبل:* ${stored.text}\n📝 *بعد:* ${newText}\n🕒 ${formatDate(now)} — ${formatTime(now)}`;
-              await session.sock.sendMessage(targetKey.remoteJid, { text: replyText, mentions: stored.senderJid ? [stored.senderJid] : [] });
-              stored.text = newText; session.messageStore.set(storeKey(targetKey.remoteJid, targetKey.id), stored);
-            }
-            continue;
-          }
-
-          // 2. Legacy edit (protocolMessage)
-          if (msg.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
-            const p = msg.message.protocolMessage; const remoteJid = p.key?.remoteJid || msg.key.remoteJid; const originalId = p.key?.id;
-            const stored = session.messageStore.get(storeKey(remoteJid, originalId));
-            const newText = extractText(p.editedMessage?.message);
-            if (newText && stored) {
-              const now = new Date();
-              session.addAlert({ id: `${originalId}_edit_${Date.now()}`, type: 'EDITED', sender: `${stored.senderName} • ${stored.senderPhone}`, messageText: `من: ${stored.text}\nإلى: ${newText}`, timeText: formatTime(now), timestamp: Date.now() });
-              const replyText = `🚫 *تم تعديل رسالة*\n\n📱 *المرسل:* ${stored.senderPhone}\n✉ *قبل:* ${stored.text}\n📝 *بعد:* ${newText}`;
-              await session.sock.sendMessage(remoteJid, { text: replyText, mentions: stored.senderJid ? [stored.senderJid] : [] });
-              stored.text = newText; session.messageStore.set(storeKey(remoteJid, originalId), stored);
-            }
-            continue;
-          }
-
-          // 3. Normal messages & media
-          if (msg.key.fromMe || !msg.message) continue;
-          const text = extractText(msg.message); const isImage = !!msg.message.imageMessage; const isVideo = !!msg.message.videoMessage; const isAudio = !!msg.message.audioMessage;
-          if (!text && !isImage && !isVideo && !isAudio) continue;
-
-          const { jid, phone, name, isGroup, remoteJid } = getSenderInfo(msg);
-          const timestamp = (msg.messageTimestamp || Date.now() / 1000) * 1000;
-          let mediaPath = null; let mediaType = '';
-
-          if (isImage || isVideo || isAudio) {
-            try {
-              const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: session.sock.updateMediaMessage });
-              const mime = msg.message.imageMessage?.mimetype || msg.message.videoMessage?.mimetype || msg.message.audioMessage?.mimetype || 'application/octet-stream';
-              let ext = '.bin';
-              if (mime.includes('jpeg')) ext = '.jpg'; else if (mime.includes('png')) ext = '.png'; else if (mime.includes('mp4')) ext = '.mp4'; else if (mime.includes('ogg')) ext = '.ogg';
-              if (isImage) { mediaType = 'image'; mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`); }
-              else if (isVideo) { mediaType = 'video'; mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`); }
-              else if (isAudio) { mediaType = 'audio'; mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`); }
-              if (mediaPath) fs.writeFileSync(mediaPath, buffer);
-            } catch (err) {}
-          }
-
-          session.messageStore.set(storeKey(remoteJid, msg.key.id), {
-            text: text || (isImage ? 'صورة' : isVideo ? 'فيديو' : isAudio ? 'تسجيل صوتي' : 'ملف'),
-            mediaType, mediaPath, senderJid: jid, senderPhone: phone, senderName: name, isGroup, remoteJid, timestamp,
-            rawMessage: msg.message, messageSecret: msg.message.messageContextInfo?.messageSecret || null
-          });
-        } catch (e) { console.error(`[${userId}] upsert error:`, e.message); }
-      }
-    });
 
     // ==========================================
     // Updates stream (delete + legacy edit)
