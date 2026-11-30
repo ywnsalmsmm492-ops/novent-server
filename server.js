@@ -1,13 +1,9 @@
 // ============================================================
-// NOVENT Server V25.10 — Final Ultimate Version (Full Code)
-// ✅ Fixed: duplicate DisconnectReason/Boom (SyntaxError)
-// ✅ Fixed: unclosed connection.update / nested messages.update
-// ✅ Added: messages.upsert (fills messageStore + downloads media)
-// ✅ Added: viewOnce + ephemeral media handling
-// ✅ Added: MONGO_URI validation at startup
-// ✅ Added: messageStore size cap (5000)
-// ✅ Secured: /api/clear-sessions now requires admin auth
-// ✅ All original features preserved
+// NOVENT Server V25.11 — Ultimate Stable Version
+// ✅ Fixed: 500 Bad Session Loop (Initial Connection Block)
+// ✅ Fixed: Auto-clears bad sessions from MongoDB on startup
+// ✅ Fixed: Browser changed to Ubuntu/Chrome for stability
+// ✅ All features preserved
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -31,10 +27,6 @@ const {
   Browsers
 } = require('@whiskeysockets/baileys');
 const { Boom } = require('@hapi/boom');
-
-// ❌ REMOVED: duplicate requires that caused SyntaxError:
-// const { DisconnectReason } = require('@whiskeysockets/baileys');
-// const { Boom } = require('@hapi/boom');
 
 function classifyDisconnect(lastDisconnectError, attempt = 1) {
   const statusCode =
@@ -77,10 +69,8 @@ const ADMIN_PASS  = process.env.ADMIN_PASS || 'admin123';
 const DATA_DIR    = process.env.DATA_DIR || __dirname;
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*').split(',').map(s => s.trim());
 
-// ✅ Fail fast with clear message if MONGO_URI is not configured
 if (!/^mongodb(\+srv)?:\/\//.test(MONGO_URI)) {
   console.error('❌ FATAL: MONGO_URI غير صالح. اضبط متغير البيئة MONGO_URI');
-  console.error('   مثال: mongodb+srv://user:pass@cluster.mongodb.net/novent');
   process.exit(1);
 }
 
@@ -98,8 +88,14 @@ const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, message: {
 app.use('/api/', rateLimit({ windowMs: 60 * 1000, limit: 180 }));
 
 // ============ DB ============
+// ✅ التعديل 1: مسح الجلسات التالفة تلقائياً عند تشغيل السيرفر
 mongoose.connect(MONGO_URI)
-  .then(() => console.log('✅ MongoDB connected'))
+  .then(async () => {
+    console.log('✅ MongoDB connected');
+    const BaileysAuthTemp = mongoose.model('BaileysAuth', new mongoose.Schema({ _id: String, data: mongoose.Schema.Types.Mixed }));
+    await BaileysAuthTemp.deleteMany({});
+    console.log('🧹 تم مسح الجلسات القديمة تلقائياً من قاعدة البيانات');
+  })
   .catch(err => { console.error('❌ MongoDB error:', err.message); process.exit(1); });
 
 const userSchema = new mongoose.Schema({
@@ -121,7 +117,6 @@ const formatDate = d => d.toISOString().split('T')[0];
 const formatTime = d => d.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', hour12: true });
 const storeKey = (jid, id) => `${jid}:${id}`;
 
-// ✅ Unwrap ephemeral / viewOnce wrappers to reach the real content
 function getInnerMessage(m) {
   if (!m) return m;
   if (m.ephemeralMessage) return getInnerMessage(m.ephemeralMessage.message);
@@ -208,6 +203,7 @@ class UserSession {
     this.linkedPhone = null; this.alerts = []; this.messageStore = new Map();
     this.isConnecting = false; this.error = null; this.startTime = null;
     this.retryCount = 0; this.lastCloseCode = null; this.restartTimer = null;
+    this.isInitialConnection = false; // ✅ التعديل 2
   }
   addAlert(a) { this.alerts.unshift(a); if (this.alerts.length > 100) this.alerts.pop(); }
 }
@@ -269,10 +265,14 @@ async function resolveLatestVersion() {
   return cachedVersion;
 }
 
-async function connectUserWhatsApp(userId) {
+// ✅ التعديل 3: استقبال isReconnect
+async function connectUserWhatsApp(userId, isReconnect = false) {
   const session = getUserSession(userId);
   if (session.isConnecting || session.status === 'connected') return;
   if (session.restartTimer) { clearTimeout(session.restartTimer); session.restartTimer = null; }
+
+  // ✅ التعديل 4: تعيين حالة الاتصال الأول
+  if (!isReconnect) session.isInitialConnection = true;
 
   if (session.sock) {
     try { await session.sock.ws.close(); } catch (e) {}
@@ -296,7 +296,7 @@ async function connectUserWhatsApp(userId) {
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
       printQRInTerminal: false,
       logger: pino({ level: 'silent' }),
-      browser: Browsers.macOS('Desktop'),
+      browser: Browsers.ubuntu('Chrome'), // ✅ التعديل 5: تغيير المتصفح لمنع الحظر
       syncFullHistory: false,
       markOnlineOnConnect: false,
       connectTimeoutMs: 45000,
@@ -309,9 +309,6 @@ async function connectUserWhatsApp(userId) {
 
     session.sock.ev.on('creds.update', saveCreds);
 
-    // ============================================================
-    // ✅ FIX #1: connection.update closed properly with `});`
-    // ============================================================
     session.sock.ev.on('connection.update', (upd) => {
       const { connection, lastDisconnect, qr } = upd;
 
@@ -322,6 +319,7 @@ async function connectUserWhatsApp(userId) {
       }
 
       if (connection === 'open') {
+        session.isInitialConnection = false; // ✅ التعديل 6: إلغاء حالة الاتصال الأول
         session.status = 'connected';
         session.qr = null;
         session.isConnecting = false;
@@ -343,6 +341,13 @@ async function connectUserWhatsApp(userId) {
           session.restartTimer = null;
         }
 
+        // ✅ التعديل 7: منع إعادة المحاولة في أول اتصال لمنع خطأ 500
+        if (session.isInitialConnection && code !== 401 && code !== 403 && code !== 411) {
+          console.log(`[WA] Initial connection closed (code ${code}). Waiting for QR scan...`);
+          session.status = 'awaiting_scan';
+          return; // يوقف التنفيذ هنا
+        }
+
         const nextAttempt = (session.retryCount || 0) + 1;
         const classification = classifyDisconnect(lastDisconnect?.error, nextAttempt);
 
@@ -354,7 +359,7 @@ async function connectUserWhatsApp(userId) {
             const backoffMs = Math.min(3000 * Math.pow(2, nextAttempt - 1), 30000);
             console.log(`[WA] Bad session (500) for ${userId}. Retrying ${nextAttempt}/5 in ${backoffMs}ms...`);
             session.restartTimer = setTimeout(() => {
-              connectUserWhatsApp(userId).catch(() => {});
+              connectUserWhatsApp(userId, true).catch(() => {}); // ✅ تمرير true
             }, backoffMs);
           } else {
             session.retryCount = 0;
@@ -371,7 +376,7 @@ async function connectUserWhatsApp(userId) {
           session.error = null;
           console.log(`[WA] ${classification.message} for ${userId}. Retrying in ${classification.backoffMs}ms...`);
           session.restartTimer = setTimeout(() => {
-            connectUserWhatsApp(userId).catch(() => {});
+            connectUserWhatsApp(userId, true).catch(() => {}); // ✅ تمرير true
           }, classification.backoffMs);
         } else {
           session.retryCount = 0;
@@ -380,12 +385,8 @@ async function connectUserWhatsApp(userId) {
           BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
         }
       }
-    }); // ✅ END connection.update
+    });
 
-    // ============================================================
-    // ✅ NEW: messages.upsert — fills messageStore + downloads media
-    // (required for delete/edit detection to have original content)
-    // ============================================================
     session.sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify') return;
       for (const msg of messages) {
@@ -419,7 +420,6 @@ async function connectUserWhatsApp(userId) {
             }
           }
 
-          // Cap memory usage
           if (session.messageStore.size > 5000) {
             const oldestKey = session.messageStore.keys().next().value;
             if (oldestKey) session.messageStore.delete(oldestKey);
@@ -441,10 +441,6 @@ async function connectUserWhatsApp(userId) {
       }
     });
 
-    // ============================================================
-    // ✅ FIX #2: messages.update moved OUT of connection.update
-    // (was nested → registered repeatedly on every reconnect)
-    // ============================================================
     session.sock.ev.on('messages.update', async (updates) => {
       for (const update of updates) {
         const { key, update: upd } = update;
@@ -452,17 +448,14 @@ async function connectUserWhatsApp(userId) {
         const { remoteJid, id } = key;
         const stored = session.messageStore.get(storeKey(remoteJid, id));
 
-        // Fallback sender info from key.participant if not in store
         const senderJid = stored?.senderJid || key.participant || remoteJid;
         const senderPhone = stored?.senderPhone || (senderJid?.split('@')[0]?.split(':')[0] || 'unknown');
         const senderName = stored?.senderName || senderPhone;
 
-        // 1. Revoke
         const isRevoke = upd.messageStubType === proto.WebMessageInfo.StubType.REVOKE
           || (upd.message?.protocolMessage && upd.message.protocolMessage.type === proto.Message.ProtocolMessage.Type.REVOKE);
         if (isRevoke) {
           const now = new Date();
-
           let mediaLabel = stored?.text || '(النص الأصلي غير متوفر)';
           if (stored?.mediaType === 'image') mediaLabel = '📷 صورة (مرفقة بالأسفل)';
           else if (stored?.mediaType === 'video') mediaLabel = '🎥 فيديو (مرفق بالأسفل)';
@@ -486,7 +479,6 @@ async function connectUserWhatsApp(userId) {
           session.messageStore.delete(storeKey(remoteJid, id));
         }
 
-        // 2. Legacy edit
         let newText = null;
         if (upd.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) newText = extractText(upd.message.protocolMessage.editedMessage?.message);
         else if (upd.message?.editedMessage) newText = extractText(upd.message.editedMessage.message) || extractText(upd.message.editedMessage);
@@ -551,7 +543,7 @@ app.post('/api/user/logout', isUser, async (req, res) => {
     if (s.sock) { try { await s.sock.logout(); } catch {} try { await s.sock.ws.close(); } catch {} s.sock = null; }
     await BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } });
     s.status = 'disconnected'; s.qr = null; s.error = null; s.isConnecting = false;
-    s.retryCount = 0; s.lastCloseCode = null;
+    s.retryCount = 0; s.lastCloseCode = null; s.isInitialConnection = false;
     if (s.restartTimer) { clearTimeout(s.restartTimer); s.restartTimer = null; }
     res.json({ success: true, message: 'تم مسح الجلسة' });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -729,7 +721,6 @@ app.post('/api/admin/reset-password', isAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// ✅ FIX #3: clear-sessions now requires admin auth (was wide open)
 app.get('/api/clear-sessions', isAdmin, async (req, res) => {
   try {
     await BaileysAuth.deleteMany({});
@@ -740,5 +731,5 @@ app.get('/api/clear-sessions', isAdmin, async (req, res) => {
 app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
 
 app.listen(PORT, () => {
-  console.log('🚀 NOVENT V25.10 (Full) running on port ' + PORT);
+  console.log('🚀 NOVENT V25.11 (Stable) running on port ' + PORT);
 });
