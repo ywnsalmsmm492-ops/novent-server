@@ -1,7 +1,8 @@
 // ============================================================
-// NOVENT Server V25.12 — Stable & Fixed for Render (QR Hang Fix)
+// NOVENT Server V25.13 — QR Hang FIXED (515/428 restart handling)
+// ✅ FIXED: QR shown once then connection stuck (Baileys 515 flow)
 // ✅ FIXED: fetchLatestBaileysVersion() infinite hang on Render
-// ✅ ADDED: Step-by-step diagnostic logs
+// ✅ IMPROVED: Sessions no longer wiped on every Render restart
 // ✅ RETAINED: All previous stability fixes
 // ============================================================
 const express = require('express');
@@ -57,6 +58,7 @@ const ADMIN_USER  = process.env.ADMIN_USER || 'admin';
 const ADMIN_PASS  = process.env.ADMIN_PASS || 'admin123';
 const DATA_DIR    = process.env.DATA_DIR || __dirname;
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*').split(',').map(s => s.trim());
+const CLEAR_SESSIONS_ON_START = process.env.CLEAR_SESSIONS_ON_START === 'true';
 
 if (!/^mongodb(\+srv)?:\/\//.test(MONGO_URI)) {
   console.error('❌ FATAL: MONGO_URI غير صالح.');
@@ -83,8 +85,12 @@ const BaileysAuth = mongoose.model('BaileysAuth', baileysAuthSchema);
 mongoose.connect(MONGO_URI)
   .then(async () => {
     console.log('✅ MongoDB connected');
-    await BaileysAuth.deleteMany({});
-    console.log('🧹 تم مسح الجلسات القديمة تلقائياً من قاعدة البيانات');
+    if (CLEAR_SESSIONS_ON_START) {
+      await BaileysAuth.deleteMany({});
+      console.log('🧹 تم مسح جميع الجلسات (CLEAR_SESSIONS_ON_START=true)');
+    } else {
+      console.log('ℹ️ تم الاحتفاظ بالجلسات السابقة (فعّل CLEAR_SESSIONS_ON_START=true للمسح عند الإقلاع)');
+    }
   })
   .catch(err => { console.error('❌ MongoDB error:', err.message); process.exit(1); });
 
@@ -213,16 +219,18 @@ async function useMongoAuthState(userId) {
 }
 
 // ============ WHATSAPP CONNECT ============
-// ✅ استخدام إصدار ثابت ومعروف لتجنب التعليق
-const FALLBACK_VERSION = [2, 3000, 1053266544]; 
+const FALLBACK_VERSION = [2, 3000, 1053266544];
 
 async function connectUserWhatsApp(userId, isReconnect = false) {
   const session = getUserSession(userId);
+
+  // منع إنشاء Socket مكرر أثناء الاتصال
   if (session.isConnecting || session.status === 'connected') return;
+
+  // إلغاء أي مؤقت إعادة اتصال مجدول (لتفادي Race)
   if (session.restartTimer) { clearTimeout(session.restartTimer); session.restartTimer = null; }
 
-  if (!isReconnect) session.isInitialConnection = true;
-
+  // تنظيف أي Socket قديم قبل إنشاء جديد
   if (session.sock) {
     try { await session.sock.ws.close(); } catch (e) {}
     try { if (session.sock.ev?.removeAllListeners) session.sock.ev.removeAllListeners(); } catch (e) {}
@@ -235,16 +243,15 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
   session.qr = null;
   session.startTime = Date.now();
 
-  console.log(`[WA] Attempting to connect for user ${userId}...`);
+  console.log(`[WA] Attempting to connect for user ${userId} (reconnect=${isReconnect})...`);
 
   try {
     if (mongoose.connection.readyState !== 1) throw new Error('MongoDB غير متصل');
-    
+
     console.log(`[WA] [${userId}] Loading auth state...`);
     const { state, saveCreds } = await useMongoAuthState(userId);
-    
-    // ✅ تخطي fetchLatestBaileysVersion واستخدام FALLBACK_VERSION مباشرة
-    const version = FALLBACK_VERSION; 
+
+    const version = FALLBACK_VERSION;
     console.log(`[WA] [${userId}] Using Baileys version: ${version.join('.')}`);
 
     console.log(`[WA] [${userId}] Creating socket...`);
@@ -258,7 +265,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       markOnlineOnConnect: false,
       connectTimeoutMs: 60000,
       keepAliveIntervalMs: 15000,
-      defaultQueryTimeoutMs: 60000, // ✅ مهم لتجنب تعليق الاستعلامات
+      defaultQueryTimeoutMs: 60000,
       getMessage: async (key) => {
         const s = session.messageStore.get(storeKey(key.remoteJid, key.id));
         return s?.rawMessage || { conversation: s?.text || '' };
@@ -270,15 +277,19 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 
     session.sock.ev.on('connection.update', (upd) => {
       const { connection, lastDisconnect, qr } = upd;
-      console.log(`[WA] [${userId}] connection.update received:`, { connection, hasQR: !!qr, code: new Boom(lastDisconnect?.error)?.output?.statusCode });
+      const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
+      console.log(`[WA] [${userId}] connection.update:`, { connection, hasQR: !!qr, code });
 
+      // ===== QR RECEIVED =====
       if (qr) {
         console.log(`[WA] [${userId}] ✅ QR Code Received!`);
         session.qr = qr;
         session.status = 'awaiting_scan';
         session.isConnecting = false;
+        session.isInitialConnection = false; // لم نعد في مرحلة الـ handshake الأولى
       }
 
+      // ===== CONNECTION OPEN =====
       if (connection === 'open') {
         console.log(`[WA] [${userId}] ✅ Connection Open!`);
         session.isInitialConnection = false;
@@ -292,27 +303,33 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
         console.log(`✅ [${userId}] Connected: ${session.linkedPhone}`);
       }
 
+      // ===== CONNECTION CLOSE =====
       if (connection === 'close') {
-        const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
         console.log(`[WA] [${userId}] Connection Closed. Code: ${code}`);
         session.isConnecting = false;
         session.qr = null;
         session.lastCloseCode = code;
 
-        if (session.restartTimer) {
-          clearTimeout(session.restartTimer);
-          session.restartTimer = null;
-        }
+        if (session.restartTimer) { clearTimeout(session.restartTimer); session.restartTimer = null; }
 
-        if (session.isInitialConnection && code !== 401 && code !== 403 && code !== 411) {
-          console.log(`[WA] [${userId}] Initial connection closed (code ${code}). Waiting for QR scan...`);
-          session.status = 'awaiting_scan';
+        // ✅ أهم إصلاح: 515 (restart required) و 428 (precondition required)
+        // تحدث هذه الأكواد بعد نجاح مسح QR، وتتطلب إعادة فتح Socket ببيانات الاعتماد الجديدة.
+        // يجب معالجتها قبل أي شرط آخر، وإلا ستبقى الجلسة معلّقة للأبد.
+        if (code === 515 || code === 428) {
+          console.log(`[WA] [${userId}] ✅ Restart required (code ${code}) after QR scan. Reconnecting with saved credentials...`);
+          session.isInitialConnection = false;
+          session.retryCount = 0;
+          session.status = 'connecting';
+          session.error = null;
+          session.restartTimer = setTimeout(() => {
+            connectUserWhatsApp(userId, true).catch((e) => console.error(`[WA] [${userId}] Restart failed:`, e));
+          }, 1000); // مهلة قصيرة لحفظ creds في MongoDB
           return;
         }
 
         const nextAttempt = (session.retryCount || 0) + 1;
-        const classification = classifyDisconnect(lastDisconnect?.error, nextAttempt);
 
+        // معالجة 500 (bad session) كما في السابق
         if (code === 500) {
           session.error = null;
           if (nextAttempt <= 5) {
@@ -330,6 +347,8 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           return;
         }
 
+        // الباقي عبر classifyDisconnect
+        const classification = classifyDisconnect(lastDisconnect?.error, nextAttempt);
         if (classification.shouldReconnect) {
           session.retryCount = nextAttempt;
           session.status = 'connecting';
@@ -453,7 +472,7 @@ app.post('/api/user/connect', isUser, (req, res) => {
   const s = getUserSession(req.user.id);
   if (s.status === 'connected') return res.json({ success: true, status: 'connected' });
   if (s.status === 'awaiting_scan') return res.json({ success: true, status: 'awaiting_scan' });
-  if (s.isConnecting) return res.json({ success: true, status: 'connecting' });
+  if (s.status === 'connecting' || s.isConnecting) return res.json({ success: true, status: 'connecting' });
   connectUserWhatsApp(req.user.id).catch(console.error);
   res.json({ success: true, status: 'connecting' });
 });
@@ -668,5 +687,5 @@ app.get('/api/clear-sessions', isAdmin, async (req, res) => {
 app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
 
 app.listen(PORT, () => {
-  console.log('🚀 NOVENT V25.12 running on port ' + PORT);
+  console.log('🚀 NOVENT V25.13 running on port ' + PORT);
 });
