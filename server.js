@@ -54,7 +54,7 @@ const userSchema = new mongoose.Schema({
 const User = mongoose.model('User', userSchema);
 
 // ==========================================
-// 2. مسارات المصادقة (Auth Routes) — دون تغيير
+// 2. مسارات المصادقة (Auth Routes)
 // ==========================================
 app.post('/api/auth/register', async (req, res) => {
   try {
@@ -79,13 +79,23 @@ app.post('/api/auth/login', async (req, res) => {
   } catch (err) { res.status(500).json({ message: 'حدث خطأ', error: err.message }); }
 });
 
-const  = (req, res, next) => {
+// ✅ تصحيح دالة isUser وإضافة سطر تتبع لمعرفة ماذا يرسل التطبيق
+const isUser = (req, res, next) => {
   const h = req.headers.authorization;
-  if (!h || !h.startsWith('Bearer ')) return res.status(401).json({ message: 'غير مصرح' });
+  console.log("🔍 Header Received from App:", h); // سيطبع في سجلات Render
+  
+  if (!h || !h.startsWith('Bearer ')) {
+    console.log("❌ Missing or malformed Bearer token");
+    return res.status(401).json({ message: 'غير مصرح' });
+  }
   try {
     const d = jwt.verify(h.split(' ')[1], JWT_SECRET);
-    req.user = d; next();
-  } catch { res.status(401).json({ message: 'توكن غير صالح' }); }
+    req.user = d; 
+    next();
+  } catch (err) { 
+    console.log("❌ JWT Verify Error:", err.message); // سيطبع سبب الرفض
+    res.status(401).json({ message: 'توكن غير صالح' }); 
+  }
 };
 
 // ==========================================
@@ -152,10 +162,9 @@ async function connectUserWhatsApp(userId) {
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
       printQRInTerminal: false,
       logger: pino({ level: 'silent' }),
-      // ✅ التعديل الجوهري: استخدام منصة macOS لإصلاح خطأ 405
-      browser: Browsers.macOS('Desktop'), // أو Browsers.macOS('Chrome')
+      browser: Browsers.macOS('Desktop'), 
       syncFullHistory: false,
-      connectTimeoutMs: 45000,          // مهلة أقصر لتسريع اكتشاف الفشل
+      connectTimeoutMs: 45000,          
       keepAliveIntervalMs: 15000,
       emitOwnEvents: false,
       markOnlineOnConnect: false,
@@ -181,39 +190,29 @@ async function connectUserWhatsApp(userId) {
 
         if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
           session.status = 'needs_reauth';
-          // حذف بيانات الاعتماد القديمة لإجبار QR جديد
           if (fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true });
           console.log(`[${userId}] Logged out — auth folder removed.`);
         } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
-          // إعادة الاتصال فورًا عند طلب إعادة التشغيل
           session.status = 'connecting';
           setTimeout(() => connectUserWhatsApp(userId).catch(console.error), 1000);
         } else {
-          // أي خطأ آخر: إعادة المحاولة بعد 5 ثوانٍ (مع حد أقصى للانتظار)
           session.status = 'disconnected';
           setTimeout(() => connectUserWhatsApp(userId).catch(console.error), 5000);
         }
       }
     });
 
-    // ==========================================
-    // استقبال الرسائل والتعديلات المشفرة (Upsert)
-    // ==========================================
     session.sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify') return;
 
       for (const msg of messages) {
         try {
-          // 1. التقاط التعديل المشفر الجديد (WhatsApp 2025+)
           if (msg.message?.secretEncryptedMessage?.secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT) {
             const targetKey = msg.message.secretEncryptedMessage.targetMessageKey;
             if (!targetKey || !targetKey.id) continue;
 
             const stored = session.messageStore.get(storeKey(targetKey.remoteJid, targetKey.id));
-            if (!stored || !stored.messageSecret) {
-              console.warn(`[${userId}] ⚠️ Edit missing secret for: ${targetKey.id}`);
-              continue;
-            }
+            if (!stored || !stored.messageSecret) continue;
 
             const newText = extractText(msg.message.secretEncryptedMessage.editedMessage?.message);
 
@@ -237,19 +236,14 @@ async function connectUserWhatsApp(userId) {
 
               const replyText = `🚫 *تم تعديل رسالة من المحادثة*\n\n📱 *المرسل:* ${senderPhone}\n👤 *الاسم:* ${senderName}\n✉ *الرسالة قبل التعديل:* ${oldText}\n📝 *بعد التعديل:* ${newText}\n🕒 *التاريخ:* ${formatDate(now)} — *الساعة:* ${formatTime(now)}\n\n⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
 
-              await session.sock.sendMessage(remoteJid, {
-                text: replyText,
-                mentions: senderJid ? [senderJid] : []
-              });
+              await session.sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
 
               stored.text = newText;
               session.messageStore.set(storeKey(remoteJid, targetKey.id), stored);
-              console.log(`[${userId}] ✏️ Encrypted Edit detected: ${targetKey.id}`);
             }
             continue;
           }
 
-          // 2. التعديل القديم (protocolMessage) كاحتياط
           if (msg.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
             const p = msg.message.protocolMessage;
             const remoteJid = p.key?.remoteJid || msg.key.remoteJid;
@@ -276,10 +270,7 @@ async function connectUserWhatsApp(userId) {
 
               const replyText = `🚫 *تم تعديل رسالة من المحادثة*\n\n📱 *المرسل:* ${senderPhone}\n👤 *الاسم:* ${senderName}\n✉ *الرسالة قبل التعديل:* ${oldText}\n📝 *بعد التعديل:* ${newText}\n🕒 *التاريخ:* ${formatDate(now)} — *الساعة:* ${formatTime(now)}\n\n⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
 
-              await session.sock.sendMessage(remoteJid, {
-                text: replyText,
-                mentions: senderJid ? [senderJid] : []
-              });
+              await session.sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
 
               stored.text = newText;
               session.messageStore.set(storeKey(remoteJid, originalId), stored);
@@ -287,7 +278,6 @@ async function connectUserWhatsApp(userId) {
             continue;
           }
 
-          // 3. استقبال الرسائل العادية وتخزينها
           if (msg.key.fromMe || !msg.message) continue;
           const text = extractText(msg.message);
           const isImage = !!msg.message.imageMessage;
@@ -319,15 +309,10 @@ async function connectUserWhatsApp(userId) {
             messageSecret: msg.message.messageContextInfo?.messageSecret || null
           });
 
-        } catch (e) {
-          console.error(`[${userId}] upsert handler error:`, e.message);
-        }
+        } catch (e) { console.error(`[${userId}] upsert handler error:`, e.message); }
       }
     });
 
-    // ==========================================
-    // استقبال التحديثات (حذف + تعديل قديم)
-    // ==========================================
     session.sock.ev.on('messages.update', async (updates) => {
       for (const update of updates) {
         const { key, update: upd } = update;
@@ -335,7 +320,6 @@ async function connectUserWhatsApp(userId) {
         const { remoteJid, id } = key;
         const stored = session.messageStore.get(storeKey(remoteJid, id));
 
-        // 1. الحذف
         const isRevoke = upd.messageStubType === proto.WebMessageInfo.StubType.REVOKE || (upd.message?.protocolMessage && upd.message.protocolMessage.type === proto.Message.ProtocolMessage.Type.REVOKE);
         if (isRevoke) {
           const senderName = stored?.senderName || 'غير معروف';
@@ -367,7 +351,6 @@ async function connectUserWhatsApp(userId) {
           session.messageStore.delete(storeKey(remoteJid, id));
         }
 
-        // 2. تعديل قديم (protocolMessage)
         let newText = null;
         if (upd.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) newText = extractText(upd.message.protocolMessage.editedMessage?.message);
         else if (upd.message?.editedMessage) newText = extractText(upd.message.editedMessage.message) || extractText(upd.message.editedMessage);
@@ -398,7 +381,7 @@ async function connectUserWhatsApp(userId) {
 }
 
 // ==========================================
-// 4. مسارات المستخدم (User Routes) — دون تغيير
+// 4. مسارات المستخدم (User Routes)
 // ==========================================
 app.post('/api/user/connect', isUser, (req, res) => {
   const session = getUserSession(req.user.id);
@@ -418,18 +401,28 @@ app.get('/api/user/dashboard', isUser, (req, res) => {
   });
 });
 
+// ✅ إصلاح مسار تسجيل الخروج (تمت إزالة الكود الذي تم لصقه بالخطأ)
 app.post('/api/user/logout', isUser, async (req, res) => {
   const session = getUserSession(req.user.id);
- try {
-  const d = jwt.verify(h.split(' ')[1], JWT_SECRET);
-  req.user = d; next();
-} catch { res.status(401).json({ message: 'توكن غير صالح' }); }try {
-  const d = jwt.verify(h.split(' ')[1], JWT_SECRET);
-  req.user = d; next();
-} catch { res.status(401).json({ message: 'توكن غير صالح' }); }
+  try {
+    if (session.sock && session.status === 'connected') await session.sock.logout();
+    session.status = 'disconnected'; 
+    session.qr = null; 
+    session.linkedPhone = null; 
+    session.alerts = []; 
+    session.messageStore.clear();
+    
+    const authDir = path.join(__dirname, `auth_${req.user.id}`);
+    if (fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true });
+    
+    res.json({ success: true, message: 'تم فصل الجهاز' });
+  } catch (e) { 
+    res.status(500).json({ error: e.message }); 
+  }
+});
 
 // ==========================================
-// 5. شاشة الـ QR — دون تغيير
+// 5. شاشة الـ QR
 // ==========================================
 app.get('/qr', async (req, res) => {
   const token = req.query.token;
