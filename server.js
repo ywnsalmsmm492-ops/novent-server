@@ -79,7 +79,7 @@ app.post('/api/auth/login', async (req, res) => {
   } catch (err) { res.status(500).json({ message: 'حدث خطأ', error: err.message }); }
 });
 
-const isUser = (req, res, next) => {
+const  = (req, res, next) => {
   const h = req.headers.authorization;
   if (!h || !h.startsWith('Bearer ')) return res.status(401).json({ message: 'غير مصرح' });
   try {
@@ -420,14 +420,13 @@ app.get('/api/user/dashboard', isUser, (req, res) => {
 
 app.post('/api/user/logout', isUser, async (req, res) => {
   const session = getUserSession(req.user.id);
-  try {
-    if (session.sock && session.status === 'connected') await session.sock.logout();
-    session.status = 'disconnected'; session.qr = null; session.linkedPhone = null; session.alerts = []; session.messageStore.clear();
-    const authDir = path.join(__dirname, `auth_${req.user.id}`);
-    if (fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true });
-    res.json({ success: true, message: 'تم فصل الجهاز' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+ try {
+  const d = jwt.verify(h.split(' ')[1], JWT_SECRET);
+  req.user = d; next();
+} catch { res.status(401).json({ message: 'توكن غير صالح' }); }try {
+  const d = jwt.verify(h.split(' ')[1], JWT_SECRET);
+  req.user = d; next();
+} catch { res.status(401).json({ message: 'توكن غير صالح' }); }
 
 // ==========================================
 // 5. شاشة الـ QR — دون تغيير
