@@ -1,14 +1,13 @@
 // ============================================================
-// NOVENT Server V25.9 — Final Ultimate Version (Full Code)
-// ✅ All syntax bugs fixed (nested close-handler, missing fn name)
-// ✅ Full Media/Delete/Edit detection restored
-// ✅ Admin Routes restored (Dashboard works)
-// ✅ macOS Platform Fix (QR works)
-// ✅ MongoDB Auth State (Sessions never lost on Render)
-// ✅ Graceful 500 handling (retry x3 before clearing)
-// ✅ Subscription Dates returned to Android App
-// ✅ Cached Baileys version (faster QR, no timeouts)
-// ✅ markOnlineOnConnect:false (prevents pairing conflicts)
+// NOVENT Server V25.10 — Final Ultimate Version (Full Code)
+// ✅ Fixed: duplicate DisconnectReason/Boom (SyntaxError)
+// ✅ Fixed: unclosed connection.update / nested messages.update
+// ✅ Added: messages.upsert (fills messageStore + downloads media)
+// ✅ Added: viewOnce + ephemeral media handling
+// ✅ Added: MONGO_URI validation at startup
+// ✅ Added: messageStore size cap (5000)
+// ✅ Secured: /api/clear-sessions now requires admin auth
+// ✅ All original features preserved
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -33,8 +32,9 @@ const {
 } = require('@whiskeysockets/baileys');
 const { Boom } = require('@hapi/boom');
 
-const { DisconnectReason } = require('@whiskeysockets/baileys');
-const { Boom } = require('@hapi/boom');
+// ❌ REMOVED: duplicate requires that caused SyntaxError:
+// const { DisconnectReason } = require('@whiskeysockets/baileys');
+// const { Boom } = require('@hapi/boom');
 
 function classifyDisconnect(lastDisconnectError, attempt = 1) {
   const statusCode =
@@ -77,6 +77,13 @@ const ADMIN_PASS  = process.env.ADMIN_PASS || 'admin123';
 const DATA_DIR    = process.env.DATA_DIR || __dirname;
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*').split(',').map(s => s.trim());
 
+// ✅ Fail fast with clear message if MONGO_URI is not configured
+if (!/^mongodb(\+srv)?:\/\//.test(MONGO_URI)) {
+  console.error('❌ FATAL: MONGO_URI غير صالح. اضبط متغير البيئة MONGO_URI');
+  console.error('   مثال: mongodb+srv://user:pass@cluster.mongodb.net/novent');
+  process.exit(1);
+}
+
 const MEDIA_DIR = path.join(DATA_DIR, 'novent_media');
 if (!fs.existsSync(MEDIA_DIR)) fs.mkdirSync(MEDIA_DIR, { recursive: true });
 
@@ -114,10 +121,26 @@ const formatDate = d => d.toISOString().split('T')[0];
 const formatTime = d => d.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', hour12: true });
 const storeKey = (jid, id) => `${jid}:${id}`;
 
+// ✅ Unwrap ephemeral / viewOnce wrappers to reach the real content
+function getInnerMessage(m) {
+  if (!m) return m;
+  if (m.ephemeralMessage) return getInnerMessage(m.ephemeralMessage.message);
+  if (m.viewOnceMessageV2) return getInnerMessage(m.viewOnceMessageV2.message);
+  if (m.viewOnceMessage) return getInnerMessage(m.viewOnceMessage.message);
+  return m;
+}
+
 function extractText(m) {
   if (!m) return null;
-  return m.conversation || m.extendedTextMessage?.text || m.imageMessage?.caption || m.videoMessage?.caption || m.documentMessage?.caption || null;
+  const inner = getInnerMessage(m);
+  return inner.conversation
+    || inner.extendedTextMessage?.text
+    || inner.imageMessage?.caption
+    || inner.videoMessage?.caption
+    || inner.documentMessage?.caption
+    || null;
 }
+
 function getSenderInfo(msg) {
   const remoteJid = msg.key.remoteJid || '';
   const isGroup = remoteJid.endsWith('@g.us');
@@ -253,7 +276,7 @@ async function connectUserWhatsApp(userId) {
 
   if (session.sock) {
     try { await session.sock.ws.close(); } catch (e) {}
-    try { session.sock.ev.removeAllListeners(); } catch (e) {}
+    try { if (session.sock.ev?.removeAllListeners) session.sock.ev.removeAllListeners(); } catch (e) {}
     session.sock = null;
   }
 
@@ -286,7 +309,9 @@ async function connectUserWhatsApp(userId) {
 
     session.sock.ev.on('creds.update', saveCreds);
 
-    // ========== CONNECTION STATE MACHINE (single, non-nested) ==========
+    // ============================================================
+    // ✅ FIX #1: connection.update closed properly with `});`
+    // ============================================================
     session.sock.ev.on('connection.update', (upd) => {
       const { connection, lastDisconnect, qr } = upd;
 
@@ -307,59 +332,119 @@ async function connectUserWhatsApp(userId) {
         console.log(`✅ [${userId}] Connected: ${session.linkedPhone}`);
       }
 
-    if (connection === 'close') {
-  const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
-  session.isConnecting = false;
-  session.qr = null;
-  session.lastCloseCode = code;
+      if (connection === 'close') {
+        const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
+        session.isConnecting = false;
+        session.qr = null;
+        session.lastCloseCode = code;
 
-  if (session.restartTimer) {
-    clearTimeout(session.restartTimer);
-    session.restartTimer = null;
-  }
+        if (session.restartTimer) {
+          clearTimeout(session.restartTimer);
+          session.restartTimer = null;
+        }
 
-  const nextAttempt = (session.retryCount || 0) + 1;
-  const classification = classifyDisconnect(lastDisconnect?.error, nextAttempt);
+        const nextAttempt = (session.retryCount || 0) + 1;
+        const classification = classifyDisconnect(lastDisconnect?.error, nextAttempt);
 
-  // معالجة خاصة لكود 500 بحد أقصى 5 محاولات
-  if (code === 500) {
-    session.error = null;
-    if (nextAttempt <= 5) {
-      session.retryCount = nextAttempt;
-      session.status = 'connecting';
-      const backoffMs = Math.min(3000 * Math.pow(2, nextAttempt - 1), 30000);
-      console.log(`[WA] Bad session (500) for ${userId}. Retrying ${nextAttempt}/5 in ${backoffMs}ms...`);
-      session.restartTimer = setTimeout(() => {
-        connectUserWhatsApp(userId).catch(() => {});
-      }, backoffMs);
-    } else {
-      session.retryCount = 0;
-      session.status = 'needs_reauth';
-      session.error = 'جلسة تالفة (500) بعد 5 محاولات — يرجى مسح الجلسة';
-      BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
-    }
-    return;
-  }
+        if (code === 500) {
+          session.error = null;
+          if (nextAttempt <= 5) {
+            session.retryCount = nextAttempt;
+            session.status = 'connecting';
+            const backoffMs = Math.min(3000 * Math.pow(2, nextAttempt - 1), 30000);
+            console.log(`[WA] Bad session (500) for ${userId}. Retrying ${nextAttempt}/5 in ${backoffMs}ms...`);
+            session.restartTimer = setTimeout(() => {
+              connectUserWhatsApp(userId).catch(() => {});
+            }, backoffMs);
+          } else {
+            session.retryCount = 0;
+            session.status = 'needs_reauth';
+            session.error = 'جلسة تالفة (500) بعد 5 محاولات — يرجى مسح الجلسة';
+            BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
+          }
+          return;
+        }
 
-  if (classification.shouldReconnect) {
-    session.retryCount = nextAttempt;
-    session.status = 'connecting';
-    session.error = null;
-    console.log(`[WA] ${classification.message} for ${userId}. Retrying in ${classification.backoffMs}ms...`);
-    session.restartTimer = setTimeout(() => {
-      connectUserWhatsApp(userId).catch(() => {});
-    }, classification.backoffMs);
-  } else {
-    session.retryCount = 0;
-    session.status = 'needs_reauth';
-    session.error = classification.message;
-    BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
-  }
-}
+        if (classification.shouldReconnect) {
+          session.retryCount = nextAttempt;
+          session.status = 'connecting';
+          session.error = null;
+          console.log(`[WA] ${classification.message} for ${userId}. Retrying in ${classification.backoffMs}ms...`);
+          session.restartTimer = setTimeout(() => {
+            connectUserWhatsApp(userId).catch(() => {});
+          }, classification.backoffMs);
+        } else {
+          session.retryCount = 0;
+          session.status = 'needs_reauth';
+          session.error = classification.message;
+          BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
+        }
+      }
+    }); // ✅ END connection.update
 
-    // ==========================================
-    // Updates stream (delete + legacy edit)
-    // ==========================================
+    // ============================================================
+    // ✅ NEW: messages.upsert — fills messageStore + downloads media
+    // (required for delete/edit detection to have original content)
+    // ============================================================
+    session.sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify') return;
+      for (const msg of messages) {
+        try {
+          if (!msg?.message || !msg.key?.remoteJid || !msg.key?.id) continue;
+          if (msg.key.fromMe) continue;
+          if (msg.key.remoteJid === 'status@broadcast') continue;
+          if (msg.key.remoteJid.endsWith('@newsletter')) continue;
+
+          const info = getSenderInfo(msg);
+          const text = extractText(msg.message);
+
+          let mediaType = null;
+          let ext = null;
+          const inner = getInnerMessage(msg.message);
+          if (inner.imageMessage) { mediaType = 'image'; ext = 'jpg'; }
+          else if (inner.videoMessage) { mediaType = 'video'; ext = 'mp4'; }
+          else if (inner.audioMessage) { mediaType = 'audio'; ext = 'ogg'; }
+
+          let mediaPath = null;
+          if (mediaType) {
+            try {
+              const buffer = await downloadMediaMessage(msg, 'buffer', {}, {
+                logger: pino({ level: 'silent' }),
+                reuploadRequest: session.sock.updateMediaMessage,
+              });
+              mediaPath = path.join(MEDIA_DIR, `${msg.key.id}.${ext}`);
+              fs.writeFileSync(mediaPath, buffer);
+            } catch (e) {
+              console.error('Media download failed:', e.message);
+            }
+          }
+
+          // Cap memory usage
+          if (session.messageStore.size > 5000) {
+            const oldestKey = session.messageStore.keys().next().value;
+            if (oldestKey) session.messageStore.delete(oldestKey);
+          }
+
+          session.messageStore.set(storeKey(msg.key.remoteJid, msg.key.id), {
+            rawMessage: msg.message,
+            text,
+            senderName: info.name,
+            senderPhone: info.phone,
+            senderJid: info.jid,
+            mediaType,
+            mediaPath,
+            timestamp: Date.now(),
+          });
+        } catch (e) {
+          console.error('messages.upsert error:', e.message);
+        }
+      }
+    });
+
+    // ============================================================
+    // ✅ FIX #2: messages.update moved OUT of connection.update
+    // (was nested → registered repeatedly on every reconnect)
+    // ============================================================
     session.sock.ev.on('messages.update', async (updates) => {
       for (const update of updates) {
         const { key, update: upd } = update;
@@ -367,12 +452,15 @@ async function connectUserWhatsApp(userId) {
         const { remoteJid, id } = key;
         const stored = session.messageStore.get(storeKey(remoteJid, id));
 
+        // Fallback sender info from key.participant if not in store
+        const senderJid = stored?.senderJid || key.participant || remoteJid;
+        const senderPhone = stored?.senderPhone || (senderJid?.split('@')[0]?.split(':')[0] || 'unknown');
+        const senderName = stored?.senderName || senderPhone;
+
         // 1. Revoke
-        const isRevoke = upd.messageStubType === proto.WebMessageInfo.StubType.REVOKE || (upd.message?.protocolMessage && upd.message.protocolMessage.type === proto.Message.ProtocolMessage.Type.REVOKE);
+        const isRevoke = upd.messageStubType === proto.WebMessageInfo.StubType.REVOKE
+          || (upd.message?.protocolMessage && upd.message.protocolMessage.type === proto.Message.ProtocolMessage.Type.REVOKE);
         if (isRevoke) {
-          const senderName = stored?.senderName || 'غير معروف';
-          const senderPhone = stored?.senderPhone || '';
-          const senderJid = stored?.senderJid;
           const now = new Date();
 
           let mediaLabel = stored?.text || '(النص الأصلي غير متوفر)';
@@ -394,7 +482,7 @@ async function connectUserWhatsApp(userId) {
             }
           } catch (e) { console.error('Reply failed', e); }
 
-          if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) fs.unlinkSync(stored.mediaPath);
+          if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) { try { fs.unlinkSync(stored.mediaPath); } catch {} }
           session.messageStore.delete(storeKey(remoteJid, id));
         }
 
@@ -404,9 +492,6 @@ async function connectUserWhatsApp(userId) {
         else if (upd.message?.editedMessage) newText = extractText(upd.message.editedMessage.message) || extractText(upd.message.editedMessage);
 
         if (newText) {
-          const senderName = stored?.senderName || 'غير معروف';
-          const senderPhone = stored?.senderPhone || '';
-          const senderJid = stored?.senderJid;
           const oldText = stored?.text || '(الرسالة الأصلية غير متوفرة)';
           const now = new Date();
           session.addAlert({ id: `${id}_edit_${Date.now()}`, type: 'EDITED', sender: `${senderName} • ${senderPhone}`, messageText: `من: ${oldText}\nإلى: ${newText}`, timeText: formatTime(now), remoteJid, timestamp: Date.now() });
@@ -422,7 +507,10 @@ async function connectUserWhatsApp(userId) {
     });
 
   } catch (err) {
-    session.isConnecting = false; session.status = 'failed'; session.error = err.message;
+    session.isConnecting = false;
+    session.status = 'failed';
+    session.error = err.message;
+    console.error(`[WA] connectUserWhatsApp failed for ${userId}:`, err.message);
   }
 }
 
@@ -463,6 +551,8 @@ app.post('/api/user/logout', isUser, async (req, res) => {
     if (s.sock) { try { await s.sock.logout(); } catch {} try { await s.sock.ws.close(); } catch {} s.sock = null; }
     await BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } });
     s.status = 'disconnected'; s.qr = null; s.error = null; s.isConnecting = false;
+    s.retryCount = 0; s.lastCloseCode = null;
+    if (s.restartTimer) { clearTimeout(s.restartTimer); s.restartTimer = null; }
     res.json({ success: true, message: 'تم مسح الجلسة' });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -473,6 +563,7 @@ app.get('/api/qr/status', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Missing token' });
   try {
     const d = jwt.verify(token, JWT_SECRET);
+    if (!d.id) return res.status(401).json({ error: 'Admin token has no session' });
     const s = getUserSession(d.id);
     let qrDataUrl = null;
     if (s.qr) { try { qrDataUrl = await QRCode.toDataURL(s.qr, { width: 320, margin: 2 }); } catch (e) {} }
@@ -596,8 +687,10 @@ app.get('/api/admin/stats', isAdmin, async (req, res) => {
 });
 
 app.get('/api/admin/users', isAdmin, async (req, res) => {
-  const users = await User.find({ role: 'user' }, '-password').sort({ createdAt: -1 }).lean();
-  res.json(users);
+  try {
+    const users = await User.find({ role: 'user' }, '-password').sort({ createdAt: -1 }).lean();
+    res.json(users);
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.post('/api/admin/renew', isAdmin, async (req, res) => {
@@ -636,14 +729,16 @@ app.post('/api/admin/reset-password', isAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// ✅ Secret route to clear all stuck sessions
-app.get('/api/clear-sessions', async (req, res) => {
-  await BaileysAuth.deleteMany({});
-  res.json({ success: true, message: '✅ تم مسح جميع الجلسات.' });
+// ✅ FIX #3: clear-sessions now requires admin auth (was wide open)
+app.get('/api/clear-sessions', isAdmin, async (req, res) => {
+  try {
+    await BaileysAuth.deleteMany({});
+    res.json({ success: true, message: '✅ تم مسح جميع الجلسات.' });
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
 
 app.listen(PORT, () => {
-  console.log('🚀 NOVENT V25.9 (Full) running on port ' + PORT);
+  console.log('🚀 NOVENT V25.10 (Full) running on port ' + PORT);
 });
