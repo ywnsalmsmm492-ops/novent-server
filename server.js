@@ -1,8 +1,10 @@
 // ============================================================
-// NOVENT Server V25.6 — Ultimate Admin + macOS Fix
+// NOVENT Server V25.7 — Final Ultimate Version
 // ✅ Admin Routes restored (Dashboard works)
 // ✅ macOS Platform Fix (QR works)
 // ✅ MongoDB Auth State (Sessions never lost on Render)
+// ✅ Full Media/Delete/Edit detection restored
+// ✅ Subscription Dates returned to Android App
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -23,7 +25,7 @@ const {
   fetchLatestBaileysVersion,
   downloadMediaMessage,
   proto,
-  Browsers // ✅ تم إضافة Browsers لإصلاح الباركود
+  Browsers
 } = require('@whiskeysockets/baileys');
 const { Boom } = require('@hapi/boom');
 
@@ -32,7 +34,7 @@ const PORT        = process.env.PORT || 3000;
 const JWT_SECRET  = process.env.JWT_SECRET || 'super_secret_novent_key_2050';
 const MONGO_URI   = process.env.MONGO_URI || 'ضع_رابط_قاعدة_البيانات_هنا';
 const ADMIN_USER  = process.env.ADMIN_USER || 'admin';
-const ADMIN_PASS  = process.env.ADMIN_PASS || 'admin123'; // يمكنك تغييرها من إعدادات Render
+const ADMIN_PASS  = process.env.ADMIN_PASS || 'admin123';
 const DATA_DIR    = process.env.DATA_DIR || __dirname;
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*').split(',').map(s => s.trim());
 
@@ -109,17 +111,31 @@ app.post('/api/auth/register', loginLimiter, async (req, res) => {
     const hashed = await bcrypt.hash(password, 10);
     const user = await User.create({ name, phone, password: hashed });
     const token = jwt.sign({ id: String(user._id), role: user.role }, JWT_SECRET, { expiresIn: '30d' });
-    res.status(201).json({ message: 'تم إنشاء الحساب', token, user: { id: user._id, name: user.name, phone: user.phone } });
+    res.status(201).json({ 
+      message: 'تم إنشاء الحساب', 
+      token, 
+      user: { id: user._id, name: user.name, phone: user.phone, subscriptionEndDate: user.subscriptionEndDate } 
+    });
   } catch (err) { res.status(500).json({ message: 'خطأ', error: err.message }); }
 });
 
+// ✅ تم تعديل مسار الدخول ليعيد تاريخ انتهاء الاشتراك
 app.post('/api/auth/login', loginLimiter, async (req, res) => {
   try {
     const { phone, password } = req.body;
     const user = await User.findOne({ phone });
     if (!user || !(await bcrypt.compare(password, user.password))) return res.status(400).json({ message: 'بيانات الدخول غير صحيحة' });
     const token = jwt.sign({ id: String(user._id), role: user.role }, JWT_SECRET, { expiresIn: '30d' });
-    res.json({ message: 'تم تسجيل الدخول', token, user: { id: user._id, name: user.name, phone: user.phone } });
+    res.json({ 
+      message: 'تم تسجيل الدخول', 
+      token, 
+      user: { 
+        id: user._id, 
+        name: user.name, 
+        phone: user.phone,
+        subscriptionEndDate: user.subscriptionEndDate // ✅ التطبيق سيعرف الآن حالة اشتراكه
+      } 
+    });
   } catch (err) { res.status(500).json({ message: 'خطأ', error: err.message }); }
 });
 
@@ -186,8 +202,7 @@ async function resolveLatestVersion() {
 
 async function connectUserWhatsApp(userId) {
   const session = getUserSession(userId);
-  if (session.isConnecting) return;
-  if (session.status === 'connected') return;
+  if (session.isConnecting || session.status === 'connected') return;
   if (session.restartTimer) { clearTimeout(session.restartTimer); session.restartTimer = null; }
 
   if (session.sock) {
@@ -259,34 +274,137 @@ async function connectUserWhatsApp(userId) {
       }
     });
 
-    // استقبال الرسائل (تم اختصاره لعدم الإطالة)
+    // ==========================================
+    // استقبال الرسائل والتعديلات المشفرة (Upsert)
+    // ==========================================
     session.sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify') return;
       for (const msg of messages) {
         try {
+          // 1. التعديل المشفر الجديد
           if (msg.message?.secretEncryptedMessage?.secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT) {
-            const tk = msg.message.secretEncryptedMessage.targetMessageKey;
-            const stored = session.messageStore.get(storeKey(tk?.remoteJid, tk?.id));
-            if (!stored) continue;
+            const targetKey = msg.message.secretEncryptedMessage.targetMessageKey;
+            if (!targetKey || !targetKey.id) continue;
+            const stored = session.messageStore.get(storeKey(targetKey.remoteJid, targetKey.id));
+            if (!stored || !stored.messageSecret) continue;
             const newText = extractText(msg.message.secretEncryptedMessage.editedMessage?.message);
             if (newText) {
               const now = new Date();
-              session.addAlert({ type: 'EDITED', sender: `${stored.senderName} • ${stored.senderPhone}`, messageText: `من: ${stored.text}\nإلى: ${newText}`, timeText: formatTime(now), timestamp: Date.now() });
-              await session.sock.sendMessage(tk.remoteJid, { text: `🚫 *تم تعديل رسالة*\n✉ قبل: ${stored.text}\n📝 بعد: ${newText}`, mentions: stored.senderJid ? [stored.senderJid] : [] });
-              stored.text = newText; session.messageStore.set(storeKey(tk.remoteJid, tk.id), stored);
+              session.addAlert({ id: `${targetKey.id}_edit_${Date.now()}`, type: 'EDITED', sender: `${stored.senderName} • ${stored.senderPhone}`, messageText: `من: ${stored.text}\nإلى: ${newText}`, timeText: formatTime(now), timestamp: Date.now() });
+              const replyText = `🚫 *تم تعديل رسالة*\n\n📱 *المرسل:* ${stored.senderPhone}\n✉ *قبل:* ${stored.text}\n📝 *بعد:* ${newText}\n🕒 ${formatDate(now)} — ${formatTime(now)}`;
+              await session.sock.sendMessage(targetKey.remoteJid, { text: replyText, mentions: stored.senderJid ? [stored.senderJid] : [] });
+              stored.text = newText; session.messageStore.set(storeKey(targetKey.remoteJid, targetKey.id), stored);
             }
             continue;
           }
+
+          // 2. التعديل القديم (protocolMessage)
+          if (msg.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
+            const p = msg.message.protocolMessage; const remoteJid = p.key?.remoteJid || msg.key.remoteJid; const originalId = p.key?.id;
+            const stored = session.messageStore.get(storeKey(remoteJid, originalId));
+            const newText = extractText(p.editedMessage?.message);
+            if (newText && stored) {
+              const now = new Date();
+              session.addAlert({ id: `${originalId}_edit_${Date.now()}`, type: 'EDITED', sender: `${stored.senderName} • ${stored.senderPhone}`, messageText: `من: ${stored.text}\nإلى: ${newText}`, timeText: formatTime(now), timestamp: Date.now() });
+              const replyText = `🚫 *تم تعديل رسالة*\n\n📱 *المرسل:* ${stored.senderPhone}\n✉ *قبل:* ${stored.text}\n📝 *بعد:* ${newText}`;
+              await session.sock.sendMessage(remoteJid, { text: replyText, mentions: stored.senderJid ? [stored.senderJid] : [] });
+              stored.text = newText; session.messageStore.set(storeKey(remoteJid, originalId), stored);
+            }
+            continue;
+          }
+
+          // 3. الرسائل العادية والوسائط
           if (msg.key.fromMe || !msg.message) continue;
           const text = extractText(msg.message); const isImage = !!msg.message.imageMessage; const isVideo = !!msg.message.videoMessage; const isAudio = !!msg.message.audioMessage;
           if (!text && !isImage && !isVideo && !isAudio) continue;
+
           const { jid, phone, name, isGroup, remoteJid } = getSenderInfo(msg);
+          const timestamp = (msg.messageTimestamp || Date.now() / 1000) * 1000;
+          let mediaPath = null; let mediaType = '';
+
+          if (isImage || isVideo || isAudio) {
+            try {
+              const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: session.sock.updateMediaMessage });
+              const mime = msg.message.imageMessage?.mimetype || msg.message.videoMessage?.mimetype || msg.message.audioMessage?.mimetype || 'application/octet-stream';
+              let ext = '.bin';
+              if (mime.includes('jpeg')) ext = '.jpg'; else if (mime.includes('png')) ext = '.png'; else if (mime.includes('mp4')) ext = '.mp4'; else if (mime.includes('ogg')) ext = '.ogg';
+              if (isImage) { mediaType = 'image'; mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`); }
+              else if (isVideo) { mediaType = 'video'; mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`); }
+              else if (isAudio) { mediaType = 'audio'; mediaPath = path.join(MEDIA_DIR, `${userId}_${msg.key.id}${ext}`); }
+              if (mediaPath) fs.writeFileSync(mediaPath, buffer);
+            } catch (err) {}
+          }
+
           session.messageStore.set(storeKey(remoteJid, msg.key.id), {
             text: text || (isImage ? 'صورة' : isVideo ? 'فيديو' : isAudio ? 'تسجيل صوتي' : 'ملف'),
-            senderJid: jid, senderPhone: phone, senderName: name, isGroup, remoteJid, timestamp: Date.now(), rawMessage: msg.message,
-            messageSecret: msg.message.messageContextInfo?.messageSecret || null
+            mediaType, mediaPath, senderJid: jid, senderPhone: phone, senderName: name, isGroup, remoteJid, timestamp,
+            rawMessage: msg.message, messageSecret: msg.message.messageContextInfo?.messageSecret || null
           });
-        } catch (e) {}
+        } catch (e) { console.error(`[${userId}] upsert error:`, e.message); }
+      }
+    });
+
+    // ==========================================
+    // استقبال التحديثات (حذف + تعديل قديم)
+    // ==========================================
+    session.sock.ev.on('messages.update', async (updates) => {
+      for (const update of updates) {
+        const { key, update: upd } = update;
+        if (!key || !upd) continue;
+        const { remoteJid, id } = key;
+        const stored = session.messageStore.get(storeKey(remoteJid, id));
+
+        // 1. الحذف
+        const isRevoke = upd.messageStubType === proto.WebMessageInfo.StubType.REVOKE || (upd.message?.protocolMessage && upd.message.protocolMessage.type === proto.Message.ProtocolMessage.Type.REVOKE);
+        if (isRevoke) {
+          const senderName = stored?.senderName || 'غير معروف';
+          const senderPhone = stored?.senderPhone || '';
+          const senderJid = stored?.senderJid;
+          const now = new Date();
+
+          let mediaLabel = stored?.text || '(النص الأصلي غير متوفر)';
+          if (stored?.mediaType === 'image') mediaLabel = '📷 صورة (مرفقة بالأسفل)';
+          else if (stored?.mediaType === 'video') mediaLabel = '🎥 فيديو (مرفق بالأسفل)';
+          else if (stored?.mediaType === 'audio') mediaLabel = '🎙️ رسالة صوتية (مرفقة بالأسفل)';
+
+          session.addAlert({ id, type: 'DELETED', sender: `${senderName} • ${senderPhone}`, messageText: mediaLabel, timeText: formatTime(now), remoteJid, timestamp: Date.now() });
+
+          try {
+            const replyText = `❌ *تم حذف رسالة من المحادثة*\n\n📱 *المرسل:* ${senderPhone}\n👤 *الاسم:* ${senderName}\n✉ *الرسالة قبل الحذف:* ${mediaLabel}\n🕒 *التاريخ:* ${formatDate(now)} *الساعة:* ${formatTime(now)}\n\n⚠ *يرجى عدم حذف أي رسالة*`;
+            if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) {
+              if (stored.mediaType === 'image') await session.sock.sendMessage(remoteJid, { image: { url: stored.mediaPath }, caption: replyText, mentions: senderJid ? [senderJid] : [] });
+              else if (stored.mediaType === 'video') await session.sock.sendMessage(remoteJid, { video: { url: stored.mediaPath }, caption: replyText, mentions: senderJid ? [senderJid] : [] });
+              else if (stored.mediaType === 'audio') { await session.sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] }); await session.sock.sendMessage(remoteJid, { audio: { url: stored.mediaPath }, mimetype: 'audio/ogg; codecs=opus', ptt: true }); }
+              else await session.sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
+            } else {
+              await session.sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
+            }
+          } catch (e) { console.error('Reply failed', e); }
+
+          if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) fs.unlinkSync(stored.mediaPath);
+          session.messageStore.delete(storeKey(remoteJid, id));
+        }
+
+        // 2. تعديل قديم (protocolMessage)
+        let newText = null;
+        if (upd.message?.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) newText = extractText(upd.message.protocolMessage.editedMessage?.message);
+        else if (upd.message?.editedMessage) newText = extractText(upd.message.editedMessage.message) || extractText(upd.message.editedMessage);
+
+        if (newText) {
+          const senderName = stored?.senderName || 'غير معروف';
+          const senderPhone = stored?.senderPhone || '';
+          const senderJid = stored?.senderJid;
+          const oldText = stored?.text || '(الرسالة الأصلية غير متوفرة)';
+          const now = new Date();
+          session.addAlert({ id: `${id}_edit_${Date.now()}`, type: 'EDITED', sender: `${senderName} • ${senderPhone}`, messageText: `من: ${oldText}\nإلى: ${newText}`, timeText: formatTime(now), remoteJid, timestamp: Date.now() });
+
+          try {
+            const replyText = `🚫 *تم تعديل رسالة من المحادثة*\n\n📱 *المرسل:* ${senderPhone}\n👤 *الاسم:* ${senderName}\n✉ *الرسالة قبل التعديل:* ${oldText}\n📝 *بعد التعديل:* ${newText}\n🕒 *التاريخ:* ${formatDate(now)} *الساعة:* ${formatTime(now)}\n\n⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
+            await session.sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
+          } catch (e) { console.error('Edit reply failed', e); }
+
+          if (stored) { stored.text = newText; session.messageStore.set(storeKey(remoteJid, id), stored); }
+        }
       }
     });
 
@@ -305,6 +423,33 @@ app.post('/api/user/connect', isUser, (req, res) => {
   res.json({ success: true, status: 'connecting' });
 });
 
+// ✅ مسار جديد لجلب بيانات المستخدم الحالي (يستخدمه التطبيق لمعرفة الاشتراك)
+app.get('/api/user/me', isUser, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id, '-password');
+    if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
+    res.json({ user });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ✅ تم تعديل لوحة التحكم لترجع تاريخ الانتهاء
+app.get('/api/user/dashboard', isUser, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    const s = getUserSession(req.user.id);
+    res.json({ 
+      status: s.status, 
+      linkedPhone: s.linkedPhone, 
+      subscriptionEndDate: user ? user.subscriptionEndDate : null, // ✅ إضافة تاريخ الانتهاء
+      alerts: s.alerts.slice(0, 50) 
+    });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 app.post('/api/user/logout', isUser, async (req, res) => {
   const userId = req.user.id; const s = getUserSession(userId);
   try {
@@ -313,11 +458,6 @@ app.post('/api/user/logout', isUser, async (req, res) => {
     s.status = 'disconnected'; s.qr = null; s.error = null; s.isConnecting = false;
     res.json({ success: true, message: 'تم مسح الجلسة' });
   } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.get('/api/user/dashboard', isUser, (req, res) => {
-  const s = getUserSession(req.user.id);
-  res.json({ status: s.status, linkedPhone: s.linkedPhone, alerts: s.alerts.slice(0, 50) });
 });
 
 // ============ QR STATUS ============
@@ -333,7 +473,7 @@ app.get('/api/qr/status', async (req, res) => {
   } catch { res.status(401).json({ error: 'Invalid token' }); }
 });
 
-// ============ QR PAGE (المعدلة) ============
+// ============ QR PAGE ============
 app.get('/qr', (req, res) => {
   res.send(`
     <!DOCTYPE html>
@@ -413,7 +553,7 @@ app.get('/qr', (req, res) => {
   `);
 });
 
-// ============ ADMIN ROUTES (تم استرجاعها لكي تعمل لوحة التحكم) ============
+// ============ ADMIN ROUTES ============
 app.post('/api/admin/login', loginLimiter, (req, res) => {
   const { username, password } = req.body || {};
   if (username === ADMIN_USER && password === ADMIN_PASS) {
@@ -458,9 +598,11 @@ app.post('/api/admin/renew', isAdmin, async (req, res) => {
       try {
         await s.sock.sendMessage(cleanPhone + '@s.whatsapp.net', { text: '🎉 *تم تجديد اشتراكك*\n\nتمت إضافة *' + n + '* يوماً.\nتاريخ الانتهاء الجديد: *' + formatDate(base) + '*' });
         notificationSent = true;
-      } catch (e) {}
+      } catch (e) { console.log('Failed to send renewal message:', e.message); }
+    } else {
+      console.log(`⚠️ Renewal: User ${phone} is not connected to WhatsApp. Notification skipped.`);
     }
-    res.json({ success: true, message: notificationSent ? 'تم التجديد وإرسال الإشعار.' : 'تم التجديد بنجاح.', newDate: base });
+    res.json({ success: true, message: notificationSent ? 'تم التجديد وإرسال الإشعار.' : 'تم التجديد بنجاح. (المستخدم غير متصل بالواتساب، لم يتم إرسال إشعار)', newDate: base });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -478,5 +620,5 @@ app.post('/api/admin/reset-password', isAdmin, async (req, res) => {
 app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
 
 app.listen(PORT, () => {
-  console.log('🚀 NOVENT V25.6 running on port ' + PORT);
+  console.log('🚀 NOVENT V25.7 running on port ' + PORT);
 });
