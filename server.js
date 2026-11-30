@@ -201,7 +201,7 @@ async function resolveLatestVersion() {
   return FALLBACK_VERSION;
 }
 
-async function connectUserWhatsApp(userId) {
+async function (userId) {
   const session = getUserSession(userId);
   if (session.isConnecting || session.status === 'connected') return;
   if (session.restartTimer) { clearTimeout(session.restartTimer); session.restartTimer = null; }
@@ -257,29 +257,50 @@ async function connectUserWhatsApp(userId) {
         const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
         session.isConnecting = false; session.qr = null; session.lastCloseCode = code;
 
-        if (code === DisconnectReason.loggedOut || code === 401) {
-          session.status = 'needs_reauth';
-          session.error = 'تم تسجيل الخروج — أعد الربط';
-          BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
-        } else if (code === 500) {
-          // ✅ معالجة خطأ الجلسة التالفة (500) تلقائياً ومسحها
-          console.log(`[WA] Session corrupted (500) for ${userId}. Clearing...`);
-          session.status = 'needs_reauth';
-          session.error = 'جلسة تالفة (500) — تم مسحها، اضغط إعادة المحاولة';
-          BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
-        } else if (code === DisconnectReason.restartRequired || code === 515) {
-          session.status = 'disconnected';
-          session.restartTimer = setTimeout(() => connectUserWhatsApp(userId).catch(() => {}), 2000);
-        } else if (session.retryCount < 3 && (code === 408 || code === 503 || code === 428)) {
-          session.retryCount++;
-          session.status = 'connecting';
-          session.restartTimer = setTimeout(() => connectUserWhatsApp(userId).catch(() => {}), 3000);
-        } else {
-          session.status = 'failed';
-          session.error = `انقطع الاتصال (كود: ${code || 'unknown'})`;
-        }
-      }
-    });
+        if (connection === 'close') {
+  const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
+  session.isConnecting = false; 
+  session.qr = null; 
+  session.lastCloseCode = code;
+
+  // 1. خطأ 500 (badSession) -> قابل للاسترداد (قد يكون مؤقتاً)
+  //    لا تمسح الجلسة فوراً. أعد المحاولة أولاً.
+  if (code === 500) {
+    if (session.retryCount < 3) {
+      session.retryCount++;
+      session.status = 'connecting';
+      console.log(`[WA] Bad session (500) for ${userId}. Retrying ${session.retryCount}/3...`);
+      session.restartTimer = setTimeout(() => (userId).catch(() => {}), 3000);
+    } else {
+      // فشلت المحاولات -> الجلسة فعلاً تالفة، امسحها الآن.
+      session.status = 'needs_reauth';
+      session.error = 'جلسة تالفة (500) بعد عدة محاولات — تم مسحها';
+      BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
+    }
+  } 
+  // 2. خطأ 515 (restartRequired) -> متوقع بعد مسح QR، أعد الاتصال فوراً
+  else if (code === DisconnectReason.restartRequired || code === 515) {
+    session.status = 'connecting';
+    session.restartTimer = setTimeout(() => (userId).catch(() => {}), 1500);
+  }
+  // 3. خطأ 401 (loggedOut) -> يحتاج إعادة ربط يدوية
+  else if (code === DisconnectReason.loggedOut || code === 401) {
+    session.status = 'needs_reauth';
+    session.error = 'تم تسجيل الخروج — أعد الربط';
+    BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
+  }
+  // 4. أخطاء شبكة مؤقتة أخرى (408, 503, 428) -> إعادة محاولة محدودة
+  else if (session.retryCount < 3 && (code === 408 || code === 503 || code === 428)) {
+    session.retryCount++;
+    session.status = 'connecting';
+    session.restartTimer = setTimeout(() => (userId).catch(() => {}), 3000);
+  }
+  // 5. فشل نهائي
+  else {
+    session.status = 'failed';
+    session.error = `انقطع الاتصال (كود: ${code || 'unknown'})`;
+  }
+}
 
     // ==========================================
     // استقبال الرسائل والتعديلات المشفرة (Upsert)
@@ -426,7 +447,7 @@ app.post('/api/user/connect', isUser, (req, res) => {
   if (s.status === 'connected') return res.json({ success: true, status: 'connected' });
   if (s.status === 'awaiting_scan') return res.json({ success: true, status: 'awaiting_scan' });
   if (s.isConnecting) return res.json({ success: true, status: 'connecting' });
-  connectUserWhatsApp(req.user.id).catch(console.error);
+  (req.user.id).catch(console.error);
   res.json({ success: true, status: 'connecting' });
 });
 
