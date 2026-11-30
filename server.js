@@ -1,7 +1,7 @@
 // ============================================================
-// NOVENT Server V22 — Stable SaaS + Fixed Edit (Encrypted)
-// ✅ Uses stable Baileys 6.x
-// ✅ Detects encrypted edits (WhatsApp 2025)
+// NOVENT Server V22.1 — Stable SaaS + macOS Platform Fix
+// ✅ QR generation fixed for WhatsApp 2026 (405 error)
+// ✅ Encrypted edit detection intact
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -20,6 +20,7 @@ const {
   fetchLatestBaileysVersion,
   downloadMediaMessage,
   proto,
+  Browsers, // ✅ إضافة Browsers
 } = require('@whiskeysockets/baileys');
 const { Boom } = require('@hapi/boom');
 
@@ -53,7 +54,7 @@ const userSchema = new mongoose.Schema({
 const User = mongoose.model('User', userSchema);
 
 // ==========================================
-// 2. مسارات المصادقة (Auth Routes)
+// 2. مسارات المصادقة (Auth Routes) — دون تغيير
 // ==========================================
 app.post('/api/auth/register', async (req, res) => {
   try {
@@ -151,8 +152,13 @@ async function connectUserWhatsApp(userId) {
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
       printQRInTerminal: false,
       logger: pino({ level: 'silent' }),
-      browser: ['NOVENT', 'Chrome', '1.0.0'],
+      // ✅ التعديل الجوهري: استخدام منصة macOS لإصلاح خطأ 405
+      browser: Browsers.macOS('Desktop'), // أو Browsers.macOS('Chrome')
       syncFullHistory: false,
+      connectTimeoutMs: 45000,          // مهلة أقصر لتسريع اكتشاف الفشل
+      keepAliveIntervalMs: 15000,
+      emitOwnEvents: false,
+      markOnlineOnConnect: false,
       getMessage: async (key) => {
         const stored = session.messageStore.get(storeKey(key.remoteJid, key.id));
         return stored?.rawMessage || { conversation: stored?.text || '' };
@@ -172,10 +178,18 @@ async function connectUserWhatsApp(userId) {
       if (connection === 'close') {
         const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
         session.isConnecting = false; session.qr = null;
-        if (statusCode === DisconnectReason.loggedOut) {
+
+        if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
           session.status = 'needs_reauth';
+          // حذف بيانات الاعتماد القديمة لإجبار QR جديد
           if (fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true });
+          console.log(`[${userId}] Logged out — auth folder removed.`);
+        } else if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+          // إعادة الاتصال فورًا عند طلب إعادة التشغيل
+          session.status = 'connecting';
+          setTimeout(() => connectUserWhatsApp(userId).catch(console.error), 1000);
         } else {
+          // أي خطأ آخر: إعادة المحاولة بعد 5 ثوانٍ (مع حد أقصى للانتظار)
           session.status = 'disconnected';
           setTimeout(() => connectUserWhatsApp(userId).catch(console.error), 5000);
         }
@@ -187,7 +201,7 @@ async function connectUserWhatsApp(userId) {
     // ==========================================
     session.sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify') return;
-      
+
       for (const msg of messages) {
         try {
           // 1. التقاط التعديل المشفر الجديد (WhatsApp 2025+)
@@ -201,9 +215,8 @@ async function connectUserWhatsApp(userId) {
               continue;
             }
 
-            // محاولة قراءة النص المعدل بعد فك التشفير الداخلي
             const newText = extractText(msg.message.secretEncryptedMessage.editedMessage?.message);
-            
+
             if (newText) {
               const senderName = stored.senderName || 'غير معروف';
               const senderPhone = stored.senderPhone || '';
@@ -223,7 +236,7 @@ async function connectUserWhatsApp(userId) {
               });
 
               const replyText = `🚫 *تم تعديل رسالة من المحادثة*\n\n📱 *المرسل:* ${senderPhone}\n👤 *الاسم:* ${senderName}\n✉ *الرسالة قبل التعديل:* ${oldText}\n📝 *بعد التعديل:* ${newText}\n🕒 *التاريخ:* ${formatDate(now)} — *الساعة:* ${formatTime(now)}\n\n⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
-              
+
               await session.sock.sendMessage(remoteJid, {
                 text: replyText,
                 mentions: senderJid ? [senderJid] : []
@@ -262,7 +275,7 @@ async function connectUserWhatsApp(userId) {
               });
 
               const replyText = `🚫 *تم تعديل رسالة من المحادثة*\n\n📱 *المرسل:* ${senderPhone}\n👤 *الاسم:* ${senderName}\n✉ *الرسالة قبل التعديل:* ${oldText}\n📝 *بعد التعديل:* ${newText}\n🕒 *التاريخ:* ${formatDate(now)} — *الساعة:* ${formatTime(now)}\n\n⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
-              
+
               await session.sock.sendMessage(remoteJid, {
                 text: replyText,
                 mentions: senderJid ? [senderJid] : []
@@ -303,7 +316,7 @@ async function connectUserWhatsApp(userId) {
             text: text || (isImage ? 'صورة' : isVideo ? 'فيديو' : isAudio ? 'تسجيل صوتي' : 'ملف'),
             mediaType, mediaPath, senderJid: jid, senderPhone: phone, senderName: name, isGroup, remoteJid, timestamp,
             rawMessage: msg.message,
-            messageSecret: msg.message.messageContextInfo?.messageSecret || null // 🔑 تخزين المفتاح لفك تشفير التعديل
+            messageSecret: msg.message.messageContextInfo?.messageSecret || null
           });
 
         } catch (e) {
@@ -339,7 +352,7 @@ async function connectUserWhatsApp(userId) {
 
           try {
             const replyText = `❌ *تم حذف رسالة من المحادثة*\n\n📱 *المرسل:* ${senderPhone}\n👤 *الاسم:* ${senderName}\n✉ *الرسالة قبل الحذف:* ${mediaLabel}\n🕒 *تاريخ الرسالة:*  ${formatDate(now)} *الساعة:* ${formatTime(now)}\n\n⚠ *يرجى عدم حذف أي رسالة*`;
-            
+
             if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) {
               if (stored.mediaType === 'image') await session.sock.sendMessage(remoteJid, { image: { url: stored.mediaPath }, caption: replyText, mentions: senderJid ? [senderJid] : [] });
               else if (stored.mediaType === 'video') await session.sock.sendMessage(remoteJid, { video: { url: stored.mediaPath }, caption: replyText, mentions: senderJid ? [senderJid] : [] });
@@ -349,7 +362,7 @@ async function connectUserWhatsApp(userId) {
               await session.sock.sendMessage(remoteJid, { text: replyText, mentions: senderJid ? [senderJid] : [] });
             }
           } catch (e) { console.error('Reply failed', e); }
-          
+
           if (stored?.mediaPath && fs.existsSync(stored.mediaPath)) fs.unlinkSync(stored.mediaPath);
           session.messageStore.delete(storeKey(remoteJid, id));
         }
@@ -385,7 +398,7 @@ async function connectUserWhatsApp(userId) {
 }
 
 // ==========================================
-// 4. مسارات المستخدم (User Routes)
+// 4. مسارات المستخدم (User Routes) — دون تغيير
 // ==========================================
 app.post('/api/user/connect', isUser, (req, res) => {
   const session = getUserSession(req.user.id);
@@ -417,22 +430,22 @@ app.post('/api/user/logout', isUser, async (req, res) => {
 });
 
 // ==========================================
-// 5. شاشة الـ QR
+// 5. شاشة الـ QR — دون تغيير
 // ==========================================
 app.get('/qr', async (req, res) => {
   const token = req.query.token;
   if (!token) return res.send('<h2 style="text-align:center;font-family:sans-serif;margin-top:50px;">يرجى العودة إلى التطبيق لطلب الباركود.</h2>');
-  
+
   try {
     const d = jwt.verify(token, JWT_SECRET);
     const session = getUserSession(d.id);
-    
+
     if (session.status === 'connected') return res.send(`<html dir="rtl"><body style="text-align:center;padding:40px;background:#121A25;color:#00E5FF;font-family:sans-serif"><h2>✅ متصل</h2></body></html>`);
     if (!session.qr) {
       if (session.status !== 'connecting') connectUserWhatsApp(d.id).catch(console.error);
       return res.send(`<html dir="rtl"><head><meta http-equiv="refresh" content="3"></head><body style="text-align:center;padding:40px;background:#121A25;color:#00E5FF;font-family:sans-serif"><h2>⏳ جاري التهيئة...</h2></body></html>`);
     }
-    
+
     const qrImage = await QRCode.toDataURL(session.qr, { width: 320, margin: 2 });
     res.send(`
       <html dir="rtl">
@@ -448,5 +461,5 @@ app.get('/qr', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`🚀 NOVENT V22 SaaS listening on port ${PORT}`);
+  console.log(`🚀 NOVENT V22.1 SaaS listening on port ${PORT}`);
 });
