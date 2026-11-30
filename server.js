@@ -278,46 +278,21 @@ async function connectUserWhatsApp(userId) {
         session.qr = null;
         session.lastCloseCode = code;
 
-        // 1) 500 (badSession) — retry 3x before clearing
-        if (code === 500) {
-          session.error = null;
-          if (session.retryCount < 3) {
-            session.retryCount++;
-            session.status = 'connecting';
-            console.log(`[WA] Bad session (500) for ${userId}. Retrying ${session.retryCount}/3...`);
-            session.restartTimer = setTimeout(() => connectUserWhatsApp(userId).catch(() => {}), 3000);
-          } else {
-            session.status = 'needs_reauth';
-            session.error = 'جلسة تالفة (500) بعد 3 محاولات — يرجى مسح الجلسة';
-            BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
-          }
-        }
-        // 2) 515 (restartRequired) — expected right after QR scan
-        else if (code === DisconnectReason.restartRequired || code === 515) {
-          session.status = 'connecting';
-          session.error = null;
-          session.restartTimer = setTimeout(() => connectUserWhatsApp(userId).catch(() => {}), 1500);
-        }
-        // 3) 401 (loggedOut) — manual re-link required
-        else if (code === DisconnectReason.loggedOut || code === 401) {
-          session.status = 'needs_reauth';
-          session.error = 'تم تسجيل الخروج — أعد الربط';
-          BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
-        }
-        // 4) Transient network errors — limited retry
-        else if (session.retryCount < 3 && (code === 408 || code === 503 || code === 428)) {
-          session.retryCount++;
-          session.status = 'connecting';
-          session.error = null;
-          session.restartTimer = setTimeout(() => connectUserWhatsApp(userId).catch(() => {}), 3000);
-        }
-        // 5) Final failure
-        else {
-          session.status = 'failed';
-          session.error = `انقطع الاتصال (كود: ${code || 'unknown'})`;
-        }
-      }
-    });
+       // 1) 500 (badSession) — transient in many cases, use exponential backoff
+if (code === 500) {
+  session.error = null;
+  if (session.retryCount < 5) { // زيادة عدد المحاولات إلى 5
+    session.retryCount++;
+    session.status = 'connecting';
+    const backoffMs = Math.min(3000 * Math.pow(2, session.retryCount - 1), 30000); // 3s, 6s, 12s, 24s, 30s
+    console.log(`[WA] Bad session (500) for ${userId}. Retrying ${session.retryCount}/5 in ${backoffMs}ms...`);
+    session.restartTimer = setTimeout(() => connectUserWhatsApp(userId).catch(() => {}), backoffMs);
+  } else {
+    session.status = 'needs_reauth';
+    session.error = 'جلسة تالفة (500) بعد 5 محاولات — يرجى مسح الجلسة';
+    BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
+  }
+}
 
     // ==========================================
     // Incoming messages & encrypted edits (upsert)
