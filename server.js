@@ -1,8 +1,8 @@
 // ============================================================
-// NOVENT Server V25.14 — QR Pairing FIXED for Baileys v7
-// ✅ FIXED: 515 detection + wait for creds flush before restart
-// ✅ FIXED: Removed hardcoded version (uses Baileys default)
-// ✅ FIXED: Session persistence across Render restarts
+// NOVENT Server V25.15 — Track ALL writes (creds + keys) + longer stabilization
+// ✅ FIXED: Track creds AND keys writes with waitForAllWrites
+// ✅ FIXED: Log creds.me presence for diagnosis
+// ✅ FIXED: 3000ms stabilization delay after 515
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -186,15 +186,15 @@ const getUserSession = (id) => {
   return s;
 };
 
-// ============ MONGO AUTH STATE (معدّل: يتتبع حفظ creds) ============
+// ============ MONGO AUTH STATE (V25.15: يتتبع كل الكتابات) ============
 async function useMongoAuthState(userId) {
   const readData  = async (k) => (await BaileysAuth.findById(`${userId}:${k}`).lean())?.data;
   const writeData = async (k, v) => BaileysAuth.findByIdAndUpdate(`${userId}:${k}`, { data: v }, { upsert: true });
   const removeData = async (k) => BaileysAuth.deleteOne({ _id: `${userId}:${k}` });
   const creds = (await readData('creds')) || initAuthCreds();
 
-  // ✅ وعد يتتبع آخر عملية حفظ لـ creds في MongoDB
-  let credsSavePromise = Promise.resolve();
+  // ✅ وعد واحد يتتبع كل عمليات الكتابة (creds + keys)
+  let pendingWrites = Promise.resolve();
 
   const keys = {
     get: async (type, ids) => {
@@ -214,24 +214,36 @@ async function useMongoAuthState(userId) {
           tasks.push(v ? writeData(k, v) : removeData(k));
         }
       }
-      await Promise.all(tasks);
+      const keysWrite = Promise.all(tasks);
+      pendingWrites = pendingWrites.then(() => keysWrite).catch((err) => {
+        console.error(`[WA] [${userId}] ❌ Keys write failed:`, err.message);
+      });
+      await keysWrite;
     },
   };
 
   const saveCreds = () => {
-    credsSavePromise = writeData('creds', creds)
-      .then(() => console.log(`[WA] [${userId}] ✅ Creds flushed to MongoDB`))
-      .catch((err) => console.error(`[WA] [${userId}] ❌ Failed to flush creds:`, err));
-    return credsSavePromise;
+    const credsWrite = writeData('creds', creds)
+      .then(() => {
+        const hasMe = !!creds.me;
+        console.log(`[WA] [${userId}] ✅ Creds flushed (me=${hasMe ? 'present' : 'MISSING'})`);
+        if (!hasMe) {
+          console.warn(`[WA] [${userId}] ⚠️ creds.me is still undefined — session may be incomplete`);
+        }
+      })
+      .catch((err) => console.error(`[WA] [${userId}] ❌ Creds write failed:`, err.message));
+
+    pendingWrites = pendingWrites.then(() => credsWrite).catch(() => {});
+    return credsWrite;
   };
 
-  const waitForCredsFlush = () => credsSavePromise;
+  // ✅ انتظار حتى تكتمل كل عمليات الكتابة (creds + keys)
+  const waitForAllWrites = () => pendingWrites;
 
-  return { state: { creds, keys }, saveCreds, waitForCredsFlush };
+  return { state: { creds, keys }, saveCreds, waitForAllWrites };
 }
 
 // ============ WHATSAPP CONNECT ============
-// ❌ تمت إزالة FALLBACK_VERSION — Baileys يستخدم الإصدار الافتراضي المرفق معه (متوافق مع بروتوكول WhatsApp الحالي)
 
 async function connectUserWhatsApp(userId, isReconnect = false) {
   const session = getUserSession(userId);
@@ -258,9 +270,8 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
     if (mongoose.connection.readyState !== 1) throw new Error('MongoDB غير متصل');
 
     console.log(`[WA] [${userId}] Loading auth state...`);
-    const { state, saveCreds, waitForCredsFlush } = await useMongoAuthState(userId);
+    const { state, saveCreds, waitForAllWrites } = await useMongoAuthState(userId);
 
-    // ✅ لا نمرر version. Baileys v7 يستخدم الإصدار الافتراضي (متوافق مع بروتوكول WhatsApp الحالي)
     console.log(`[WA] [${userId}] Creating socket (using Baileys default version)...`);
     session.sock = makeWASocket({
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
@@ -322,31 +333,39 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 
         if (session.restartTimer) { clearTimeout(session.restartTimer); session.restartTimer = null; }
 
-        // ✅ إصلاح جذري: 515 (restart required) و 428 (precondition required)
-        // يجب انتظار حفظ creds في MongoDB قبل إعادة الاتصال، وإلا سيفشل Socket الجديد بكود 500
+        // ✅ إصلاح V25.15: 515 (restart required) و 428 (precondition required)
+        // ننتظر جميع الكتابات (creds + keys) ثم ننتظر 3000ms إضافية للاستقرار
         if (code === 515 || code === 428) {
-          console.log(`[WA] [${userId}] ✅ Restart required (code ${code}). Waiting for creds flush before reconnect...`);
+          console.log(`[WA] [${userId}] ✅ Restart required (code ${code}). Waiting for ALL writes (creds + keys)...`);
+
           session.isInitialConnection = false;
           session.retryCount = 0;
           session.status = 'connecting';
           session.error = null;
 
+          // مهلة 15 ثانية لجميع الكتابات
           const timeoutPromise = new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('Creds flush timeout after 10s')), 10000)
+            setTimeout(() => reject(new Error('All writes flush timeout after 15s')), 15000)
           );
 
-          Promise.race([waitForCredsFlush(), timeoutPromise])
+          Promise.race([waitForAllWrites(), timeoutPromise])
             .then(() => {
-              console.log(`[WA] [${userId}] Creds flushed. Reconnecting with new credentials...`);
+              console.log(`[WA] [${userId}] All writes flushed. Waiting 3000ms for WhatsApp servers to stabilize...`);
+              // تأخير 3000ms للسماح لخوادم WhatsApp بإكمال تسجيل الاقتران
               session.restartTimer = setTimeout(() => {
-                connectUserWhatsApp(userId, true).catch((e) => console.error(`[WA] [${userId}] Restart failed:`, e));
-              }, 500);
+                console.log(`[WA] [${userId}] Reconnecting with new credentials...`);
+                connectUserWhatsApp(userId, true).catch((e) =>
+                  console.error(`[WA] [${userId}] Restart failed:`, e)
+                );
+              }, 3000);
             })
             .catch((err) => {
-              console.error(`[WA] [${userId}] Creds flush error/timeout:`, err.message);
+              console.error(`[WA] [${userId}] Flush error/timeout:`, err.message);
               session.restartTimer = setTimeout(() => {
-                connectUserWhatsApp(userId, true).catch((e) => console.error(`[WA] [${userId}] Restart after flush error failed:`, e));
-              }, 2000);
+                connectUserWhatsApp(userId, true).catch((e) =>
+                  console.error(`[WA] [${userId}] Restart after flush error failed:`, e)
+                );
+              }, 3000);
             });
 
           return;
@@ -354,19 +373,20 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 
         const nextAttempt = (session.retryCount || 0) + 1;
 
-        // معالجة 500 (bad session) — قد تكون قابلة للاسترداد إذا كان السبب هو creds ناقصة
+        // معالجة 500 (bad session) — نعطي 3 محاولات فقط الآن بدلاً من 5
         if (code === 500) {
           session.error = null;
-          if (nextAttempt <= 5) {
+          if (nextAttempt <= 3) {
             session.retryCount = nextAttempt;
             session.status = 'connecting';
             const backoffMs = Math.min(3000 * Math.pow(2, nextAttempt - 1), 30000);
-            console.log(`[WA] [${userId}] Bad session (500). Retrying ${nextAttempt}/5 in ${backoffMs}ms...`);
+            console.log(`[WA] [${userId}] Bad session (500). Retrying ${nextAttempt}/3 in ${backoffMs}ms...`);
             session.restartTimer = setTimeout(() => { connectUserWhatsApp(userId, true).catch(() => {}); }, backoffMs);
           } else {
             session.retryCount = 0;
             session.status = 'needs_reauth';
-            session.error = 'جلسة تالفة (500) بعد 5 محاولات — يرجى مسح الجلسة';
+            session.error = 'جلسة تالفة (500) بعد 3 محاولات — يرجى مسح الجلسة وإعادة مسح QR';
+            console.error(`[WA] [${userId}] ⚠️ Session is BAD. Need fresh QR scan.`);
             BaileysAuth.deleteMany({ _id: { $regex: `^${userId}:` } }).catch(() => {});
           }
           return;
@@ -712,5 +732,5 @@ app.get('/api/clear-sessions', isAdmin, async (req, res) => {
 app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
 
 app.listen(PORT, () => {
-  console.log('🚀 NOVENT V25.14 running on port ' + PORT);
+  console.log('🚀 NOVENT V25.15 running on port ' + PORT);
 });
