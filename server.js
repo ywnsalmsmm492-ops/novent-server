@@ -1,9 +1,8 @@
 // ============================================================
-// NOVENT Server V25.11.1 — Stable & Fixed for Render
-// ✅ Fixed: Cannot overwrite `BaileysAuth` model once compiled
-// ✅ Auto-clears bad sessions from MongoDB on startup
-// ✅ Prevents 500 Bad Session loop (Initial Connection Block)
-// ✅ Browser changed to Ubuntu/Chrome for stability
+// NOVENT Server V25.12 — Stable & Fixed for Render (QR Hang Fix)
+// ✅ FIXED: fetchLatestBaileysVersion() infinite hang on Render
+// ✅ ADDED: Step-by-step diagnostic logs
+// ✅ RETAINED: All previous stability fixes
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -41,23 +40,13 @@ function classifyDisconnect(lastDisconnectError, attempt = 1) {
   ].filter((v) => typeof v === 'number'));
 
   if (statusCode === 401 || fatalCodes.has(statusCode)) {
-    return {
-      shouldReconnect: false,
-      backoffMs: 0,
-      statusCode,
-      message: 'انتهت صلاحية الجلسة أو تم تسجيل الخروج، يلزم مسح QR من جديد',
-    };
+    return { shouldReconnect: false, backoffMs: 0, statusCode, message: 'انتهت صلاحية الجلسة أو تم تسجيل الخروج، يلزم مسح QR من جديد' };
   }
 
   const baseDelay = Math.min(3000 * Math.pow(1.6, Math.max(0, attempt - 1)), 30000);
   const jitter = Math.floor(Math.random() * 1000);
 
-  return {
-    shouldReconnect: true,
-    backoffMs: Math.round(baseDelay + jitter),
-    statusCode,
-    message: `انقطاع قابل للاسترداد (كود: ${statusCode || 'غير معروف'})`,
-  };
+  return { shouldReconnect: true, backoffMs: Math.round(baseDelay + jitter), statusCode, message: `انقطاع قابل للاسترداد (كود: ${statusCode || 'غير معروف'})` };
 }
 
 // ============ ENV ============
@@ -70,7 +59,7 @@ const DATA_DIR    = process.env.DATA_DIR || __dirname;
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*').split(',').map(s => s.trim());
 
 if (!/^mongodb(\+srv)?:\/\//.test(MONGO_URI)) {
-  console.error('❌ FATAL: MONGO_URI غير صالح. اضبط متغير البيئة MONGO_URI');
+  console.error('❌ FATAL: MONGO_URI غير صالح.');
   process.exit(1);
 }
 
@@ -88,11 +77,9 @@ const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, message: {
 app.use('/api/', rateLimit({ windowMs: 60 * 1000, limit: 180 }));
 
 // ============ DB ============
-// ✅ تعريف النموذج أولاً قبل استخدامه في أي مكان
 const baileysAuthSchema = new mongoose.Schema({ _id: String, data: mongoose.Schema.Types.Mixed }, { timestamps: true });
 const BaileysAuth = mongoose.model('BaileysAuth', baileysAuthSchema);
 
-// ✅ الآن يمكن استخدامه داخل .then() بدون إعادة تعريف
 mongoose.connect(MONGO_URI)
   .then(async () => {
     console.log('✅ MongoDB connected');
@@ -128,12 +115,7 @@ function getInnerMessage(m) {
 function extractText(m) {
   if (!m) return null;
   const inner = getInnerMessage(m);
-  return inner.conversation
-    || inner.extendedTextMessage?.text
-    || inner.imageMessage?.caption
-    || inner.videoMessage?.caption
-    || inner.documentMessage?.caption
-    || null;
+  return inner.conversation || inner.extendedTextMessage?.text || inner.imageMessage?.caption || inner.videoMessage?.caption || inner.documentMessage?.caption || null;
 }
 
 function getSenderInfo(msg) {
@@ -168,11 +150,7 @@ app.post('/api/auth/register', loginLimiter, async (req, res) => {
     const hashed = await bcrypt.hash(password, 10);
     const user = await User.create({ name, phone, password: hashed });
     const token = jwt.sign({ id: String(user._id), role: user.role }, JWT_SECRET, { expiresIn: '30d' });
-    res.status(201).json({
-      message: 'تم إنشاء الحساب',
-      token,
-      user: { id: user._id, name: user.name, phone: user.phone, subscriptionEndDate: user.subscriptionEndDate }
-    });
+    res.status(201).json({ message: 'تم إنشاء الحساب', token, user: { id: user._id, name: user.name, phone: user.phone, subscriptionEndDate: user.subscriptionEndDate } });
   } catch (err) { res.status(500).json({ message: 'خطأ', error: err.message }); }
 });
 
@@ -182,16 +160,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
     const user = await User.findOne({ phone });
     if (!user || !(await bcrypt.compare(password, user.password))) return res.status(400).json({ message: 'بيانات الدخول غير صحيحة' });
     const token = jwt.sign({ id: String(user._id), role: user.role }, JWT_SECRET, { expiresIn: '30d' });
-    res.json({
-      message: 'تم تسجيل الدخول',
-      token,
-      user: {
-        id: user._id,
-        name: user.name,
-        phone: user.phone,
-        subscriptionEndDate: user.subscriptionEndDate
-      }
-    });
+    res.json({ message: 'تم تسجيل الدخول', token, user: { id: user._id, name: user.name, phone: user.phone, subscriptionEndDate: user.subscriptionEndDate } });
   } catch (err) { res.status(500).json({ message: 'خطأ', error: err.message }); }
 });
 
@@ -244,26 +213,8 @@ async function useMongoAuthState(userId) {
 }
 
 // ============ WHATSAPP CONNECT ============
-const FALLBACK_VERSION = [2, 3000, 1053266544];
-let cachedVersion = null;
-
-async function resolveLatestVersion() {
-  if (cachedVersion) return cachedVersion;
-  try {
-    const fetched = await Promise.race([
-      fetchLatestBaileysVersion(),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('version fetch timeout')), 8000))
-    ]);
-    if (fetched?.version?.length === 3) {
-      cachedVersion = fetched.version;
-      console.log('✅ Baileys version cached:', cachedVersion.join('.'));
-      return cachedVersion;
-    }
-  } catch (e) {}
-  cachedVersion = FALLBACK_VERSION;
-  console.log('⚠️ Using fallback Baileys version:', cachedVersion.join('.'));
-  return cachedVersion;
-}
+// ✅ استخدام إصدار ثابت ومعروف لتجنب التعليق
+const FALLBACK_VERSION = [2, 3000, 1053266544]; 
 
 async function connectUserWhatsApp(userId, isReconnect = false) {
   const session = getUserSession(userId);
@@ -284,11 +235,19 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
   session.qr = null;
   session.startTime = Date.now();
 
+  console.log(`[WA] Attempting to connect for user ${userId}...`);
+
   try {
     if (mongoose.connection.readyState !== 1) throw new Error('MongoDB غير متصل');
+    
+    console.log(`[WA] [${userId}] Loading auth state...`);
     const { state, saveCreds } = await useMongoAuthState(userId);
-    const version = await resolveLatestVersion();
+    
+    // ✅ تخطي fetchLatestBaileysVersion واستخدام FALLBACK_VERSION مباشرة
+    const version = FALLBACK_VERSION; 
+    console.log(`[WA] [${userId}] Using Baileys version: ${version.join('.')}`);
 
+    console.log(`[WA] [${userId}] Creating socket...`);
     session.sock = makeWASocket({
       version,
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
@@ -297,8 +256,9 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       browser: Browsers.ubuntu('Chrome'),
       syncFullHistory: false,
       markOnlineOnConnect: false,
-      connectTimeoutMs: 45000,
+      connectTimeoutMs: 60000,
       keepAliveIntervalMs: 15000,
+      defaultQueryTimeoutMs: 60000, // ✅ مهم لتجنب تعليق الاستعلامات
       getMessage: async (key) => {
         const s = session.messageStore.get(storeKey(key.remoteJid, key.id));
         return s?.rawMessage || { conversation: s?.text || '' };
@@ -306,17 +266,21 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
     });
 
     session.sock.ev.on('creds.update', saveCreds);
+    console.log(`[WA] [${userId}] Socket created. Waiting for connection.update...`);
 
     session.sock.ev.on('connection.update', (upd) => {
       const { connection, lastDisconnect, qr } = upd;
+      console.log(`[WA] [${userId}] connection.update received:`, { connection, hasQR: !!qr, code: new Boom(lastDisconnect?.error)?.output?.statusCode });
 
       if (qr) {
+        console.log(`[WA] [${userId}] ✅ QR Code Received!`);
         session.qr = qr;
         session.status = 'awaiting_scan';
         session.isConnecting = false;
       }
 
       if (connection === 'open') {
+        console.log(`[WA] [${userId}] ✅ Connection Open!`);
         session.isInitialConnection = false;
         session.status = 'connected';
         session.qr = null;
@@ -330,6 +294,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 
       if (connection === 'close') {
         const code = new Boom(lastDisconnect?.error)?.output?.statusCode;
+        console.log(`[WA] [${userId}] Connection Closed. Code: ${code}`);
         session.isConnecting = false;
         session.qr = null;
         session.lastCloseCode = code;
@@ -340,7 +305,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
         }
 
         if (session.isInitialConnection && code !== 401 && code !== 403 && code !== 411) {
-          console.log(`[WA] Initial connection closed (code ${code}). Waiting for QR scan...`);
+          console.log(`[WA] [${userId}] Initial connection closed (code ${code}). Waiting for QR scan...`);
           session.status = 'awaiting_scan';
           return;
         }
@@ -354,10 +319,8 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
             session.retryCount = nextAttempt;
             session.status = 'connecting';
             const backoffMs = Math.min(3000 * Math.pow(2, nextAttempt - 1), 30000);
-            console.log(`[WA] Bad session (500) for ${userId}. Retrying ${nextAttempt}/5 in ${backoffMs}ms...`);
-            session.restartTimer = setTimeout(() => {
-              connectUserWhatsApp(userId, true).catch(() => {});
-            }, backoffMs);
+            console.log(`[WA] [${userId}] Bad session (500). Retrying ${nextAttempt}/5 in ${backoffMs}ms...`);
+            session.restartTimer = setTimeout(() => { connectUserWhatsApp(userId, true).catch(() => {}); }, backoffMs);
           } else {
             session.retryCount = 0;
             session.status = 'needs_reauth';
@@ -371,10 +334,8 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           session.retryCount = nextAttempt;
           session.status = 'connecting';
           session.error = null;
-          console.log(`[WA] ${classification.message} for ${userId}. Retrying in ${classification.backoffMs}ms...`);
-          session.restartTimer = setTimeout(() => {
-            connectUserWhatsApp(userId, true).catch(() => {});
-          }, classification.backoffMs);
+          console.log(`[WA] [${userId}] Reconnecting in ${classification.backoffMs}ms...`);
+          session.restartTimer = setTimeout(() => { connectUserWhatsApp(userId, true).catch(() => {}); }, classification.backoffMs);
         } else {
           session.retryCount = 0;
           session.status = 'needs_reauth';
@@ -396,8 +357,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           const info = getSenderInfo(msg);
           const text = extractText(msg.message);
 
-          let mediaType = null;
-          let ext = null;
+          let mediaType = null; let ext = null;
           const inner = getInnerMessage(msg.message);
           if (inner.imageMessage) { mediaType = 'image'; ext = 'jpg'; }
           else if (inner.videoMessage) { mediaType = 'video'; ext = 'mp4'; }
@@ -406,15 +366,10 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           let mediaPath = null;
           if (mediaType) {
             try {
-              const buffer = await downloadMediaMessage(msg, 'buffer', {}, {
-                logger: pino({ level: 'silent' }),
-                reuploadRequest: session.sock.updateMediaMessage,
-              });
+              const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: session.sock.updateMediaMessage });
               mediaPath = path.join(MEDIA_DIR, `${msg.key.id}.${ext}`);
               fs.writeFileSync(mediaPath, buffer);
-            } catch (e) {
-              console.error('Media download failed:', e.message);
-            }
+            } catch (e) { console.error('Media download failed:', e.message); }
           }
 
           if (session.messageStore.size > 5000) {
@@ -423,18 +378,9 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           }
 
           session.messageStore.set(storeKey(msg.key.remoteJid, msg.key.id), {
-            rawMessage: msg.message,
-            text,
-            senderName: info.name,
-            senderPhone: info.phone,
-            senderJid: info.jid,
-            mediaType,
-            mediaPath,
-            timestamp: Date.now(),
+            rawMessage: msg.message, text, senderName: info.name, senderPhone: info.phone, senderJid: info.jid, mediaType, mediaPath, timestamp: Date.now(),
           });
-        } catch (e) {
-          console.error('messages.upsert error:', e.message);
-        }
+        } catch (e) { console.error('messages.upsert error:', e.message); }
       }
     });
 
@@ -449,8 +395,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
         const senderPhone = stored?.senderPhone || (senderJid?.split('@')[0]?.split(':')[0] || 'unknown');
         const senderName = stored?.senderName || senderPhone;
 
-        const isRevoke = upd.messageStubType === proto.WebMessageInfo.StubType.REVOKE
-          || (upd.message?.protocolMessage && upd.message.protocolMessage.type === proto.Message.ProtocolMessage.Type.REVOKE);
+        const isRevoke = upd.messageStubType === proto.WebMessageInfo.StubType.REVOKE || (upd.message?.protocolMessage && upd.message.protocolMessage.type === proto.Message.ProtocolMessage.Type.REVOKE);
         if (isRevoke) {
           const now = new Date();
           let mediaLabel = stored?.text || '(النص الأصلي غير متوفر)';
@@ -496,10 +441,10 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
     });
 
   } catch (err) {
+    console.error(`[WA] ❌ connectUserWhatsApp failed for ${userId}:`, err);
     session.isConnecting = false;
     session.status = 'failed';
     session.error = err.message;
-    console.error(`[WA] connectUserWhatsApp failed for ${userId}:`, err.message);
   }
 }
 
@@ -525,12 +470,7 @@ app.get('/api/user/dashboard', isUser, async (req, res) => {
   try {
     const user = await User.findById(req.user.id);
     const s = getUserSession(req.user.id);
-    res.json({
-      status: s.status,
-      linkedPhone: s.linkedPhone,
-      subscriptionEndDate: user ? user.subscriptionEndDate : null,
-      alerts: s.alerts.slice(0, 50)
-    });
+    res.json({ status: s.status, linkedPhone: s.linkedPhone, subscriptionEndDate: user ? user.subscriptionEndDate : null, alerts: s.alerts.slice(0, 50) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -728,5 +668,5 @@ app.get('/api/clear-sessions', isAdmin, async (req, res) => {
 app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
 
 app.listen(PORT, () => {
-  console.log('🚀 NOVENT V25.11.1 running on port ' + PORT);
+  console.log('🚀 NOVENT V25.12 running on port ' + PORT);
 });
