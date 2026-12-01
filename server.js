@@ -1,5 +1,6 @@
 // ============================================================
-// NOVENT Server V26.3 — In-app renewal notifications + reliable WhatsApp notice,
+// NOVENT Server V26.4 — /debug shows Baileys version + event counters
+// (V26.3: In-app renewal notifications + reliable WhatsApp notice,
 // deep edit-text extraction, /debug page (event shapes)
 // (V26.2: Auto-restore sessions on startup + supervisor,
 // extra edit detection paths + diagnostics (DEBUG_WA))
@@ -49,6 +50,17 @@ async function loadBaileys() {
   proto = baileys.proto;
   BufferJSON = baileys.BufferJSON;
   return baileys;
+}
+
+function getBaileysVersion() {
+  const candidates = [
+    path.join(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'package.json'),
+    path.join(__dirname, 'node_modules', '@whiskeysockets', 'baileys', 'package.json'),
+  ];
+  for (const f of candidates) {
+    try { return JSON.parse(fs.readFileSync(f, 'utf8')).version; } catch {}
+  }
+  return 'unknown';
 }
 
 let waVersionCache = { v: null, t: 0 };
@@ -278,6 +290,7 @@ class UserSession {
     this.isConnecting = false; this.error = null; this.startTime = null;
     this.retryCount = 0; this.resetCount = 0; this.lastCloseCode = null;
     this.restartTimer = null; this.watchdog = null; this.epoch = 0;
+    this.stats = { upsert: 0, update: 0, protocol: 0, decryptFail: 0, edits: 0 };
     this.debugEvents = [];         // آخر الأحداث (شكلها فقط) لصفحة /debug
     this.wantConnected = false;    // جلسة مربوطة سابقاً → المشرف يعيد وصلها تلقائياً
     this.ownIds = new Set();       // معرفات رسائلي أنا (لتجاهل تعديلها/حذفها)
@@ -599,6 +612,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       const mentions = sJid ? [sJid] : [];
       const now = new Date();
 
+      session.stats.edits++;
       console.log(`[WA] [${userId}] ✏️ Edit detected via ${source} (id=${id}, stored=${!!stored})`);
 
       session.addAlert({ id: `${id}_edit_${Date.now()}`, type: 'EDITED', sender: `${sName} • ${sPhone}`, messageText: `من: ${oldText}\nإلى: ${newText}`, timeText: formatTime(now), remoteJid, timestamp: Date.now() });
@@ -617,12 +631,13 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
         try {
           if (!msg?.message) {
             if (msg?.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
-              pushDebug(session, 'decrypt-fail', { id: msg.key?.id, jid: maskJid(msg.key?.remoteJid), params: msg.messageStubParameters || [] });
+              session.stats.decryptFail++; pushDebug(session, 'decrypt-fail', { id: msg.key?.id, jid: maskJid(msg.key?.remoteJid), params: msg.messageStubParameters || [] });
               console.log(`[WA] [${userId}] ⚠️ upsert failed to decrypt (CIPHERTEXT) id=${msg.key?.id} params=${JSON.stringify(msg.messageStubParameters || []).slice(0, 120)}`);
             }
             continue;
           }
           if (!msg.key?.remoteJid || !msg.key?.id) continue;
+          session.stats.upsert++;
           if (msg.key.remoteJid !== 'status@broadcast') pushDebug(session, 'upsert', { type, fromMe: !!msg.key.fromMe, jid: maskJid(msg.key.remoteJid), id: msg.key.id, shape: shape(msg.message) });
           if (msg.key.fromMe) {
             session.ownIds.add(msg.key.id);
@@ -650,6 +665,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 
           const inner = getInnerMessage(msg.message);
           if (inner?.protocolMessage) {
+            session.stats.protocol++;
             console.log(`[WA] [${userId}] protocolMessage type=${inner.protocolMessage.type} (ignored)`);
             continue; // رسائل نظام لا تُخزَّن
           }
@@ -695,6 +711,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           if (DEBUG_WA || upd.message || upd.messageStubType) {
             console.log(`[WA] [${userId}] update id=${id} fromMe=${key.fromMe} stub=${upd.messageStubType} msgKeys=${upd.message ? Object.keys(upd.message) : null} stored=${!!stored}`);
           }
+          session.stats.update++;
           if (upd.message || upd.messageStubType) pushDebug(session, 'update', { id, jid: maskJid(remoteJid), fromMe: !!key.fromMe, stub: upd.messageStubType, stored: !!stored, shape: shape(upd.message) });
           // نراقب الآخرين فقط: نتجاهل رسائلي أنا
           if (session.ownIds.has(id) || (key.fromMe && !stored)) continue;
@@ -1050,8 +1067,8 @@ app.get('/api/admin/debug-events', (req, res) => {
     const d = jwt.verify(raw, JWT_SECRET);
     if (d.role !== 'admin') return res.status(403).json({ message: 'صلاحيات غير كافية' });
     const out = {};
-    for (const s of userSessions.values()) out[s.userId] = { status: s.status, linkedPhone: s.linkedPhone ? maskJid(s.linkedPhone + '@x') : null, lastCloseCode: s.lastCloseCode, events: s.debugEvents.slice(-60) };
-    res.json(out);
+    for (const s of userSessions.values()) out[s.userId] = { status: s.status, linkedPhone: s.linkedPhone ? maskJid(s.linkedPhone + '@x') : null, lastCloseCode: s.lastCloseCode, stats: s.stats, events: s.debugEvents.slice(-60) };
+    res.json({ server: { version: '26.4', baileys: getBaileysVersion(), node: process.version, uptimeSec: Math.floor(process.uptime()) }, sessions: out });
   } catch { res.status(401).json({ message: 'توكن غير صالح' }); }
 });
 
@@ -1105,7 +1122,8 @@ function startSupervisor() {
 
 (async () => {
   await loadBaileys();
-  app.listen(PORT, () => console.log('🚀 NOVENT V26.3 running on port ' + PORT));
+  console.log('[WA] Baileys version:', getBaileysVersion());
+  app.listen(PORT, () => console.log('🚀 NOVENT V26.4 running on port ' + PORT));
   startSupervisor();
   restoreSessions().catch((e) => console.error('restoreSessions failed:', e.message));
 })().catch((e) => { console.error('❌ Startup failed:', e); process.exit(1); });
