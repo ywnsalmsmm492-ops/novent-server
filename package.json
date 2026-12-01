@@ -1,17 +1,17 @@
 {
   "name": "novent-server",
-  "version": "23.0.0",
-  "description": "NOVENT SaaS Platform - Production Ready",
+  "version": "26.0.0",
+  "description": "NOVENT SaaS Platform",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "engines": {
-    "node": "20.x"
+    "node": ">=20"
   },
   "dependencies": {
     "@hapi/boom": "^10.0.1",
-    "@whiskeysockets/baileys": "^6.7.18",
+    "@whiskeysockets/baileys": "latest",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
