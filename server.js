@@ -1,5 +1,7 @@
 // ============================================================
-// NOVENT Server V26.1 — Edit detection (update + upsert), sticker restore
+// NOVENT Server V26.2 — Auto-restore sessions on startup + supervisor,
+// extra edit detection paths + diagnostics (DEBUG_WA)
+// (V26.1: Edit detection (update + upsert), sticker restore)
 // (V26.0: Rewrite of session / connection layer)
 // - يعمل مع Baileys v6 (CommonJS) و v7 (ESM) عبر dynamic import
 // - تخزين الجلسة كنص JSON (String) بدل Mixed لتفادي تلف المفاتيح
@@ -66,6 +68,7 @@ const ADMIN_PASS  = process.env.ADMIN_PASS || 'admin123';
 const DATA_DIR    = process.env.DATA_DIR || __dirname;
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*').split(',').map(s => s.trim());
 const CLEAR_SESSIONS_ON_START = process.env.CLEAR_SESSIONS_ON_START === 'true';
+const DEBUG_WA = process.env.DEBUG_WA === 'true';
 
 if (!/^mongodb(\+srv)?:\/\//.test(MONGO_URI)) {
   console.error('❌ FATAL: MONGO_URI غير صالح.');
@@ -95,7 +98,7 @@ const BaileysAuth = mongoose.model('BaileysAuth', baileysAuthSchema);
 
 const clearAuth = (userId) => BaileysAuth.deleteMany({ _id: { $regex: '^' + String(userId) + ':' } });
 
-mongoose.connect(MONGO_URI)
+const dbReady = mongoose.connect(MONGO_URI)
   .then(async () => {
     console.log('✅ MongoDB connected');
     if (CLEAR_SESSIONS_ON_START) {
@@ -221,6 +224,8 @@ class UserSession {
     this.isConnecting = false; this.error = null; this.startTime = null;
     this.retryCount = 0; this.resetCount = 0; this.lastCloseCode = null;
     this.restartTimer = null; this.watchdog = null; this.epoch = 0;
+    this.wantConnected = false;    // جلسة مربوطة سابقاً → المشرف يعيد وصلها تلقائياً
+    this.ownIds = new Set();       // معرفات رسائلي أنا (لتجاهل تعديلها/حذفها)
     this.idIndex = new Map();      // id -> storeKey (احتياط عند اختلاف remoteJid بين LID والرقم)
     this.recentEdits = new Map();  // منع تكرار تنبيه التعديل من مسارين
   }
@@ -432,6 +437,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       if (connection === 'open') {
         if (session.watchdog) { clearTimeout(session.watchdog); session.watchdog = null; }
         session.status = 'connected';
+        session.wantConnected = true;
         session.qr = null;
         session.isConnecting = false;
         session.retryCount = 0;
@@ -480,6 +486,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           } else {
             session.resetCount = 0;
             session.status = 'needs_reauth';
+            session.wantConnected = false;
             session.error = `تعذر إنشاء جلسة صالحة (كود ${code}) بعد عدة محاولات. حدّث Baileys وتأكد من نسخة سيرفر واحدة.`;
             clearAuth(userId).catch(() => {});
           }
@@ -495,7 +502,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 
         // باقي الأكواد: إعادة اتصال تدريجية
         const nextAttempt = (session.retryCount || 0) + 1;
-        if (nextAttempt > 8) {
+        if (!paired && nextAttempt > 8) {
           session.retryCount = 0;
           session.status = 'failed';
           session.error = code === 405
@@ -548,12 +555,24 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       if (!isCurrent()) return;
       for (const msg of messages) {
         try {
-          if (!msg?.message || !msg.key?.remoteJid || !msg.key?.id) continue;
-          if (msg.key.fromMe) continue;
+          if (!msg?.message) {
+            if (msg?.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
+              console.log(`[WA] [${userId}] ⚠️ upsert failed to decrypt (CIPHERTEXT) id=${msg.key?.id} params=${JSON.stringify(msg.messageStubParameters || []).slice(0, 120)}`);
+            }
+            continue;
+          }
+          if (!msg.key?.remoteJid || !msg.key?.id) continue;
+          if (msg.key.fromMe) {
+            session.ownIds.add(msg.key.id);
+            if (session.ownIds.size > 5000) session.ownIds.delete(session.ownIds.values().next().value);
+            continue;
+          }
           if (msg.key.remoteJid === 'status@broadcast') continue;
           if (msg.key.remoteJid.endsWith('@newsletter')) continue;
 
           const info = getSenderInfo(msg);
+
+          if (DEBUG_WA) console.log(`[DBG] [${userId}] upsert type=${type} jid=${msg.key.remoteJid} keys=${Object.keys(msg.message)}`);
 
           // التعديل قد يصل هنا كرسالة بروتوكول (بدل/مع messages.update)
           const edit = getEditInfo(msg.message);
@@ -568,9 +587,18 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           if (type !== 'notify') continue;
 
           const inner = getInnerMessage(msg.message);
-          if (inner?.protocolMessage) continue; // رسائل نظام (حذف/إعدادات...) لا تُخزَّن
+          if (inner?.protocolMessage) {
+            console.log(`[WA] [${userId}] protocolMessage type=${inner.protocolMessage.type} (ignored)`);
+            continue; // رسائل نظام لا تُخزَّن
+          }
 
           const text = extractText(msg.message);
+
+          // بعض الإصدارات تعيد تسليم الرسالة المعدّلة بنفس المعرّف كرسالة عادية
+          const prevStored = session.getMsg(msg.key.remoteJid, msg.key.id);
+          if (prevStored && text && prevStored.text && prevStored.text !== text) {
+            await handleEdit({ remoteJid: msg.key.remoteJid, id: msg.key.id, newText: text, senderJid: info.jid, senderPhone: info.phone, senderName: info.name, source: 'upsert-resend' });
+          }
 
           let mediaType = null; let ext = null;
           if (inner.imageMessage) { mediaType = 'image'; ext = 'jpg'; }
@@ -600,9 +628,13 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
         try {
           const { key, update: upd } = update;
           if (!key || !upd) continue;
-          if (key.fromMe) continue; // نراقب الآخرين فقط
           const { remoteJid, id } = key;
           const stored = session.getMsg(remoteJid, id);
+          if (DEBUG_WA || upd.message || upd.messageStubType) {
+            console.log(`[WA] [${userId}] update id=${id} fromMe=${key.fromMe} stub=${upd.messageStubType} msgKeys=${upd.message ? Object.keys(upd.message) : null} stored=${!!stored}`);
+          }
+          // نراقب الآخرين فقط: نتجاهل رسائلي أنا
+          if (session.ownIds.has(id) || (key.fromMe && !stored)) continue;
 
           const senderJid = stored?.senderJid || key.participant || remoteJid;
           const senderPhone = stored?.senderPhone || (senderJid?.split('@')[0]?.split(':')[0] || 'unknown');
@@ -653,6 +685,10 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           const edit = getEditInfo(upd.message);
           if (edit) newText = edit.newText;
           else if (upd.message?.editedMessage) newText = extractText(upd.message.editedMessage.message) || extractText(upd.message.editedMessage);
+          else if (upd.message) {
+            const t = extractText(upd.message);
+            if (t && stored?.text && t !== stored.text) newText = t;
+          }
 
           if (newText) {
             await handleEdit({ remoteJid, id, newText, senderJid, senderPhone, senderName, source: 'update' });
@@ -701,6 +737,7 @@ app.post('/api/user/logout', isUser, async (req, res) => {
   const userId = req.user.id; const s = getUserSession(userId);
   try {
     s.epoch += 1;               // يلغي أي إعادة اتصال معلّقة
+    s.wantConnected = false;
     clearTimers(s);
     const sock = s.sock;
     s.sock = null;              // معالجات السوكيت تتجاهل أي حدث بعد الآن
@@ -888,7 +925,7 @@ app.post('/api/admin/reset-password', isAdmin, async (req, res) => {
 
 app.get('/api/clear-sessions', isAdmin, async (req, res) => {
   try {
-    for (const s of userSessions.values()) { s.epoch += 1; clearTimers(s); await teardownSocket(s); s.status = 'disconnected'; s.isConnecting = false; s.qr = null; }
+    for (const s of userSessions.values()) { s.epoch += 1; s.wantConnected = false; clearTimers(s); await teardownSocket(s); s.status = 'disconnected'; s.isConnecting = false; s.qr = null; }
     await BaileysAuth.deleteMany({});
     res.json({ success: true, message: '✅ تم مسح جميع الجلسات.' });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -899,7 +936,41 @@ app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(pro
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e?.message || e));
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e?.message || e));
 
+// يعيد وصل كل الجلسات المحفوظة بعد إعادة تشغيل/نشر السيرفر
+async function restoreSessions() {
+  await dbReady;
+  const docs = await BaileysAuth.find({ _id: { $regex: ':creds$' } }, '_id data').lean();
+  const ids = [];
+  for (const d of docs) {
+    if (typeof d.data !== 'string') continue;
+    try { if (!JSON.parse(d.data).me) continue; } catch { continue; }
+    ids.push(String(d._id).slice(0, -':creds'.length));
+  }
+  console.log(`[WA] ♻️ Restoring ${ids.length} saved session(s)...`);
+  for (const id of ids) {
+    const s = getUserSession(id);
+    s.wantConnected = true;
+    connectUserWhatsApp(id, true).catch((e) => console.error(`[WA] [${id}] restore failed:`, e.message));
+    await new Promise((r) => setTimeout(r, 1500)); // تدرّج لتخفيف الحمل
+  }
+}
+
+// مشرف: كل دقيقة يعيد وصل الجلسات المربوطة التي انقطعت ولم تعد تحاول
+function startSupervisor() {
+  setInterval(() => {
+    for (const s of userSessions.values()) {
+      if (!s.wantConnected || s.isConnecting || s.restartTimer) continue;
+      if (['connected', 'connecting', 'awaiting_scan', 'needs_reauth'].includes(s.status)) continue;
+      if (s.lastCloseCode === 440 || s.lastCloseCode === 403) continue;
+      console.log(`[WA] [${s.userId}] 🔁 Supervisor reviving (status=${s.status})`);
+      connectUserWhatsApp(s.userId, true).catch(() => {});
+    }
+  }, 60000);
+}
+
 (async () => {
   await loadBaileys();
-  app.listen(PORT, () => console.log('🚀 NOVENT V26.1 running on port ' + PORT));
+  app.listen(PORT, () => console.log('🚀 NOVENT V26.2 running on port ' + PORT));
+  startSupervisor();
+  restoreSessions().catch((e) => console.error('restoreSessions failed:', e.message));
 })().catch((e) => { console.error('❌ Startup failed:', e); process.exit(1); });
