@@ -1,8 +1,7 @@
 // ============================================================
-// NOVENT Server V25.15 — Track ALL writes (creds + keys) + longer stabilization
-// ✅ FIXED: Track creds AND keys writes with waitForAllWrites
-// ✅ FIXED: Log creds.me presence for diagnosis
-// ✅ FIXED: 3000ms stabilization delay after 515
+// NOVENT Server V25.16 — Final Fix for BufferJSON (Session Fix)
+// ✅ FIXED: useMongoAuthState now correctly uses BufferJSON
+// ✅ FIXED: Session persists correctly, no more "corrupt session" (500)
 // ============================================================
 const express = require('express');
 const cors = require('cors');
@@ -22,7 +21,8 @@ const {
   makeCacheableSignalKeyStore,
   downloadMediaMessage,
   proto,
-  Browsers
+  Browsers,
+  BufferJSON // 🔑 المفتاح لحل مشكلة الجلسة التالفة
 } = require('@whiskeysockets/baileys');
 const { Boom } = require('@hapi/boom');
 
@@ -87,7 +87,7 @@ mongoose.connect(MONGO_URI)
       await BaileysAuth.deleteMany({});
       console.log('🧹 تم مسح جميع الجلسات (CLEAR_SESSIONS_ON_START=true)');
     } else {
-      console.log('ℹ️ تم الاحتفاظ بالجلسات السابقة (فعّل CLEAR_SESSIONS_ON_START=true للمسح عند الإقلاع)');
+      console.log('ℹ️ تم الاحتفاظ بالجلسات السابقة');
     }
   })
   .catch(err => { console.error('❌ MongoDB error:', err.message); process.exit(1); });
@@ -186,14 +186,28 @@ const getUserSession = (id) => {
   return s;
 };
 
-// ============ MONGO AUTH STATE (V25.15: يتتبع كل الكتابات) ============
+// ============ 🔑 MONGO AUTH STATE (V25.16 — الإصلاح النهائي مع BufferJSON) ============
 async function useMongoAuthState(userId) {
-  const readData  = async (k) => (await BaileysAuth.findById(`${userId}:${k}`).lean())?.data;
-  const writeData = async (k, v) => BaileysAuth.findByIdAndUpdate(`${userId}:${k}`, { data: v }, { upsert: true });
+  // ✅ قراءة مع فك تشفير BufferJSON
+  const readData = async (k) => {
+    const doc = await BaileysAuth.findById(`${userId}:${k}`).lean();
+    if (!doc?.data) return null;
+    return JSON.parse(JSON.stringify(doc.data), BufferJSON.reviver);
+  };
+
+  // ✅ كتابة مع تحويل Buffers إلى JSON صالح
+  const writeData = async (k, v) => {
+    const serialized = JSON.parse(JSON.stringify(v, BufferJSON.replacer));
+    return BaileysAuth.findByIdAndUpdate(
+      `${userId}:${k}`,
+      { data: serialized },
+      { upsert: true }
+    );
+  };
+
   const removeData = async (k) => BaileysAuth.deleteOne({ _id: `${userId}:${k}` });
   const creds = (await readData('creds')) || initAuthCreds();
 
-  // ✅ وعد واحد يتتبع كل عمليات الكتابة (creds + keys)
   let pendingWrites = Promise.resolve();
 
   const keys = {
@@ -201,7 +215,9 @@ async function useMongoAuthState(userId) {
       const out = {};
       await Promise.all(ids.map(async (id) => {
         let v = await readData(`${type}-${id}`);
-        if (type === 'app-state-sync-key' && v) v = proto.Message.AppStateSyncKeyData.fromObject(v);
+        if (type === 'app-state-sync-key' && v) {
+          try { v = proto.Message.AppStateSyncKeyData.fromObject(v); } catch {}
+        }
         out[id] = v;
       }));
       return out;
@@ -210,7 +226,8 @@ async function useMongoAuthState(userId) {
       const tasks = [];
       for (const cat of Object.keys(data)) {
         for (const id of Object.keys(data[cat])) {
-          const v = data[cat][id]; const k = `${cat}-${id}`;
+          const v = data[cat][id];
+          const k = `${cat}-${id}`;
           tasks.push(v ? writeData(k, v) : removeData(k));
         }
       }
@@ -237,14 +254,12 @@ async function useMongoAuthState(userId) {
     return credsWrite;
   };
 
-  // ✅ انتظار حتى تكتمل كل عمليات الكتابة (creds + keys)
   const waitForAllWrites = () => pendingWrites;
 
   return { state: { creds, keys }, saveCreds, waitForAllWrites };
 }
 
 // ============ WHATSAPP CONNECT ============
-
 async function connectUserWhatsApp(userId, isReconnect = false) {
   const session = getUserSession(userId);
 
@@ -272,7 +287,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
     console.log(`[WA] [${userId}] Loading auth state...`);
     const { state, saveCreds, waitForAllWrites } = await useMongoAuthState(userId);
 
-    console.log(`[WA] [${userId}] Creating socket (using Baileys default version)...`);
+    console.log(`[WA] [${userId}] Creating socket...`);
     session.sock = makeWASocket({
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
       printQRInTerminal: false,
@@ -295,13 +310,11 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
     session.sock.ev.on('connection.update', (upd) => {
       const { connection, lastDisconnect, qr } = upd;
 
-      // ✅ استخراج آمن لرمز الحالة (يدعم Baileys v6 و v7)
       const code = lastDisconnect?.error?.output?.statusCode
                 || new Boom(lastDisconnect?.error)?.output?.statusCode;
 
       console.log(`[WA] [${userId}] connection.update:`, { connection, hasQR: !!qr, code });
 
-      // ===== QR RECEIVED =====
       if (qr) {
         console.log(`[WA] [${userId}] ✅ QR Code Received!`);
         session.qr = qr;
@@ -310,7 +323,6 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
         session.isInitialConnection = false;
       }
 
-      // ===== CONNECTION OPEN =====
       if (connection === 'open') {
         console.log(`[WA] [${userId}] ✅ Connection Open!`);
         session.isInitialConnection = false;
@@ -324,7 +336,6 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
         console.log(`✅ [${userId}] Connected: ${session.linkedPhone}`);
       }
 
-      // ===== CONNECTION CLOSE =====
       if (connection === 'close') {
         console.log(`[WA] [${userId}] Connection Closed. Code: ${code}`);
         session.isConnecting = false;
@@ -333,17 +344,14 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 
         if (session.restartTimer) { clearTimeout(session.restartTimer); session.restartTimer = null; }
 
-        // ✅ إصلاح V25.15: 515 (restart required) و 428 (precondition required)
-        // ننتظر جميع الكتابات (creds + keys) ثم ننتظر 3000ms إضافية للاستقرار
+        // ✅ 515 (restart required) و 428 (precondition required)
         if (code === 515 || code === 428) {
-          console.log(`[WA] [${userId}] ✅ Restart required (code ${code}). Waiting for ALL writes (creds + keys)...`);
-
+          console.log(`[WA] [${userId}] ✅ Restart required (code ${code}). Waiting for writes...`);
           session.isInitialConnection = false;
           session.retryCount = 0;
           session.status = 'connecting';
           session.error = null;
 
-          // مهلة 15 ثانية لجميع الكتابات
           const timeoutPromise = new Promise((_, reject) =>
             setTimeout(() => reject(new Error('All writes flush timeout after 15s')), 15000)
           );
@@ -351,7 +359,6 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           Promise.race([waitForAllWrites(), timeoutPromise])
             .then(() => {
               console.log(`[WA] [${userId}] All writes flushed. Waiting 3000ms for WhatsApp servers to stabilize...`);
-              // تأخير 3000ms للسماح لخوادم WhatsApp بإكمال تسجيل الاقتران
               session.restartTimer = setTimeout(() => {
                 console.log(`[WA] [${userId}] Reconnecting with new credentials...`);
                 connectUserWhatsApp(userId, true).catch((e) =>
@@ -373,7 +380,6 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 
         const nextAttempt = (session.retryCount || 0) + 1;
 
-        // معالجة 500 (bad session) — نعطي 3 محاولات فقط الآن بدلاً من 5
         if (code === 500) {
           session.error = null;
           if (nextAttempt <= 3) {
@@ -392,7 +398,6 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           return;
         }
 
-        // الباقي عبر classifyDisconnect
         const classification = classifyDisconnect(lastDisconnect?.error, nextAttempt);
         if (classification.shouldReconnect) {
           session.retryCount = nextAttempt;
@@ -704,10 +709,8 @@ app.post('/api/admin/renew', isAdmin, async (req, res) => {
         await s.sock.sendMessage(cleanPhone + '@s.whatsapp.net', { text: '🎉 *تم تجديد اشتراكك*\n\nتمت إضافة *' + n + '* يوماً.\nتاريخ الانتهاء الجديد: *' + formatDate(base) + '*' });
         notificationSent = true;
       } catch (e) { console.log('Failed to send renewal message:', e.message); }
-    } else {
-      console.log(`⚠️ Renewal: User ${phone} is not connected to WhatsApp. Notification skipped.`);
     }
-    res.json({ success: true, message: notificationSent ? 'تم التجديد وإرسال الإشعار.' : 'تم التجديد بنجاح. (المستخدم غير متصل بالواتساب، لم يتم إرسال إشعار)', newDate: base });
+    res.json({ success: true, message: notificationSent ? 'تم التجديد وإرسال الإشعار.' : 'تم التجديد بنجاح. (المستخدم غير متصل)', newDate: base });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -732,5 +735,5 @@ app.get('/api/clear-sessions', isAdmin, async (req, res) => {
 app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
 
 app.listen(PORT, () => {
-  console.log('🚀 NOVENT V25.15 running on port ' + PORT);
+  console.log('🚀 NOVENT V25.16 running on port ' + PORT);
 });
