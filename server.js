@@ -1099,6 +1099,31 @@ app.get('/api/admin/users', isAdmin, async (req, res) => {
     res.json(users);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// --- الكود الجديد الذي نضيفه ---
+app.get('/api/admin/analytics/growth', isAdmin, async (req, res) => {
+  try {
+    const days = 7; // آخر 7 أيام
+    const dateLimit = new Date();
+    dateLimit.setDate(dateLimit.getDate() - days);
+
+    // تجميع المستخدمين حسب تاريخ التسجيل
+    const growth = await User.aggregate([
+      { $match: { role: 'user', createdAt: { $gte: dateLimit } } },
+      {
+        $group: {
+          _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: TZ } },
+          count: { $sum: 1 }
+        }
+      },
+      { $sort: { _id: 1 } }
+    ]);
+    
+    res.json(growth);
+  } catch (err) { 
+    res.status(500).json({ error: err.message }); 
+  }
+});
+// -------------------------------
 
 // إرسال رسالة واتساب بالتجديد
 async function sendRenewalWhatsApp(user, n, base) {
