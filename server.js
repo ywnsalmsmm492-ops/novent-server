@@ -118,6 +118,9 @@ const userSchema = new mongoose.Schema({
   role: { type: String, default: 'user', enum: ['user', 'admin'] },
   subscriptionEndDate: { type: Date, default: null },
   linkedPhone: { type: String, default: null },
+  isSuspended: { type: Boolean, default: false },
+  suspendedReason: { type: String, default: null },
+  lastSessionAt: { type: Date, default: null },
   createdAt: { type: Date, default: Date.now },
 });
 const User = mongoose.model('User', userSchema);
@@ -282,12 +285,26 @@ function getStatusCode(err) {
 
 // ============ AUTH ============
 function authMiddleware(requiredRole) {
-  return (req, res, next) => {
+  return async (req, res, next) => {
     const h = req.headers.authorization;
     if (!h || !h.startsWith('Bearer ')) return res.status(401).json({ message: 'غير مصرح' });
     try {
       const d = jwt.verify(h.slice(7), JWT_SECRET);
       if (requiredRole && d.role !== requiredRole) return res.status(403).json({ message: 'صلاحيات غير كافية' });
+      
+      if (!requiredRole) {
+        try {
+          const u = await User.findById(d.id, 'isSuspended suspendedReason').lean();
+          if (u?.isSuspended) {
+            return res.status(403).json({ 
+              message: 'الحساب موقوف',
+              suspended: true,
+              reason: u.suspendedReason || 'موقوف من الإدارة'
+            });
+          }
+        } catch (_) {}
+      }
+      
       req.user = d; next();
     } catch { res.status(401).json({ message: 'توكن غير صالح' }); }
   };
@@ -566,9 +583,14 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
         session.resetCount = 0;
         session.lastCloseCode = null;
         session.error = null;
-        session.linkedPhone = (sock.user?.id || '').split(':')[0].split('@')[0] || null;
-        console.log(`✅ [${userId}] Connected: ${session.linkedPhone}`);
-      }
+         session.linkedPhone = (sock.user?.id || '').split(':')[0].split('@')[0] || null;
+  console.log(`✅ [${userId}] Connected: ${session.linkedPhone}`);
+  
+  User.updateOne(
+    { _id: userId },
+    { $set: { lastSessionAt: new Date(), linkedPhone: session.linkedPhone } }
+  ).catch((e) => console.error('lastSessionAt update failed:', e.message));
+}
 
       if (connection === 'close') {
         clearTimers(session);
@@ -1129,8 +1151,8 @@ async function sendRenewalWhatsApp(user, n, base) {
 
 app.post('/api/admin/renew', isAdmin, async (req, res) => {
   try {
-    const { phone, days } = req.body; const n = parseInt(days, 10);
-    if (!phone || !n || n < 1) return res.status(400).json({ message: 'بيانات غير صالحة' });
+     const { phone, days } = req.body; const n = parseInt(days, 10);
+    if (!phone || !n || n < 1 || n > 3650) return res.status(400).json({ message: 'المدة يجب أن تكون بين 1 و 3650 يوم' });
     const user = await User.findOne({ phone });
     if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
     const base = user.subscriptionEndDate && user.subscriptionEndDate > new Date() ? new Date(user.subscriptionEndDate) : new Date();
@@ -1198,6 +1220,84 @@ async function go(){var out=document.getElementById('out');out.textContent='...'
 function copyAll(){navigator.clipboard.writeText(document.getElementById('out').textContent);}
 </script></body></html>`;
 app.get('/debug', (req, res) => res.type('html').send(DEBUG_HTML));
+
+// ============ USER MANAGEMENT (New) ============
+app.get('/api/admin/users/:id', isAdmin, async (req, res) => {
+  try {
+    const user = await User.findById(req.params.id, '-password').lean();
+    if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
+    const s = getUserSession(req.params.id);
+    res.json({ 
+      user, 
+      session: { status: s.status, linkedPhone: s.linkedPhone, hasQR: !!s.qr, error: s.error, lastCloseCode: s.lastCloseCode, startTime: s.startTime }
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/admin/users/:id/suspend', isAdmin, async (req, res) => {
+  try {
+    const { suspended, reason } = req.body;
+    const user = await User.findById(req.params.id);
+    if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
+    
+    user.isSuspended = !!suspended;
+    user.suspendedReason = suspended ? (reason || 'موقوف من الإدارة') : null;
+    await user.save();
+    
+    if (suspended) {
+      const s = getUserSession(String(user._id));
+      s.epoch += 1;
+      s.wantConnected = false;
+      clearTimers(s);
+      await teardownSocket(s);
+      s.status = 'disconnected';
+      s.isConnecting = false;
+      s.qr = null;
+      s.error = 'تم إيقاف الحساب من الإدارة.';
+    }
+    
+    res.json({ success: true, user: { id: user._id, name: user.name, phone: user.phone, isSuspended: user.isSuspended } });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/admin/sessions', isAdmin, async (req, res) => {
+  try {
+    const sessions = [];
+    for (const s of userSessions.values()) {
+      const user = await User.findById(s.userId, 'name phone isSuspended lastSessionAt linkedPhone').lean();
+      sessions.push({
+        userId: s.userId,
+        userName: user?.name || 'غير معروف',
+        phone: user?.phone || '—',
+        isSuspended: user?.isSuspended || false,
+        lastSessionAt: user?.lastSessionAt || null,
+        status: s.status,
+        linkedPhone: s.linkedPhone,
+        hasQR: !!s.qr,
+        error: s.error,
+        lastCloseCode: s.lastCloseCode,
+        startTime: s.startTime,
+        stats: s.stats,
+      });
+    }
+    res.json({ sessions });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/admin/sessions/:userId/disconnect', isAdmin, async (req, res) => {
+  try {
+    const s = getUserSession(req.params.userId);
+    s.epoch += 1;
+    s.wantConnected = false;
+    clearTimers(s);
+    await teardownSocket(s);
+    s.status = 'disconnected';
+    s.isConnecting = false;
+    s.qr = null;
+    s.linkedPhone = null;
+    res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
 
 // ============ USER SETTINGS ENDPOINTS ============
 app.get('/api/user/settings', isUser, async (req, res) => {
