@@ -1329,7 +1329,54 @@ app.put('/api/user/settings', isUser, async (req, res) => {
     res.json({ success: true, settings: s });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
+// ============ BROADCAST ============
+app.get('/api/admin/broadcast/preview', isAdmin, async (req, res) => {
+  try {
+    const target = req.query.target || 'all';
+    let query = { role: 'user' };
+    const now = new Date();
+    const soon = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
 
+    if (target === 'active') query.subscriptionEndDate = { $gt: now };
+    else if (target === 'expired') query.$or = [{ subscriptionEndDate: null }, { subscriptionEndDate: { $lte: now } }];
+    else if (target === 'soon') query.subscriptionEndDate = { $gt: now, $lte: soon };
+
+    const count = await User.countDocuments(query);
+    res.json({ count, target });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/admin/broadcast', isAdmin, async (req, res) => {
+  try {
+    const { title, body, target } = req.body;
+    if (!title || !body) return res.status(400).json({ message: 'العنوان والنص مطلوبان' });
+    if (title.length > 100) return res.status(400).json({ message: 'العنوان طويل جداً (100 حرف كحد أقصى)' });
+    if (body.length > 500) return res.status(400).json({ message: 'النص طويل جداً (500 حرف كحد أقصى)' });
+
+    let query = { role: 'user' };
+    const now = new Date();
+    const soon = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+
+    if (target === 'active') query.subscriptionEndDate = { $gt: now };
+    else if (target === 'expired') query.$or = [{ subscriptionEndDate: null }, { subscriptionEndDate: { $lte: now } }];
+    else if (target === 'soon') query.subscriptionEndDate = { $gt: now, $lte: soon };
+
+    const users = await User.find(query, '_id').lean();
+    if (users.length === 0) return res.status(404).json({ message: 'لا يوجد مستخدمون مطابقون' });
+
+    const notifications = users.map(u => ({
+      userId: String(u._id),
+      type: 'broadcast',
+      title,
+      body,
+      read: false,
+      createdAt: new Date(),
+    }));
+
+    await Notification.insertMany(notifications);
+    res.json({ success: true, sent: users.length, message: `تم الإرسال إلى ${users.length} مستخدم` });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
 app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
 
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e?.message || e));
