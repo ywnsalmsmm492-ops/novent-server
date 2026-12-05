@@ -815,7 +815,18 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
                   if (st.monitoringEnabled && okChat && !isExcluded(st, vPhone)) {
                     const nowV = new Date();
                     const vText = `🚫 *تم إرسال رسالة لمرة واحدة*\n\n📱 *المرسل:* ${vPhone}\n👤 *الاسم:* ${msg.pushName || vPhone}\n📎 *تعذر استرجاع الملف*\n🕒 *التاريخ:* ${formatDate(nowV)} *الساعة:* ${formatTime(nowV)}\n\n⚠ *لا يمكنك إرسال الرسائل لمرة واحدة*`;
-                    await sock.sendMessage(vJid, { text: vText, mentions: vi.jid ? [vi.jid] : [] });
+                                       // نطلب من الجوال يعيد إرسال المحتوى، وإذا ما وصل خلال 12 ثانية نرسل التنبيه النصي
+                    session.pendingVO = session.pendingVO || new Map();
+                    try {
+                      await sock.requestPlaceholderResend(msg.key);
+                      console.log(`[WA] [${userId}] 📥 resend requested for view-once id=${msg.key.id}`);
+                    } catch (e) { console.log(`[WA] [${userId}] resend request failed: ${e.message}`); }
+                    const vMentionsP = vi.jid ? [vi.jid] : [];
+                    const timerP = setTimeout(async () => {
+                      session.pendingVO.delete(msg.key.id);
+                      try { await sock.sendMessage(vJid, { text: vText, mentions: vMentionsP }); } catch (e) { console.error('View-once text fallback failed', e.message); }
+                    }, 12000);
+                    session.pendingVO.set(msg.key.id, timerP);
                   }
                 }
               } catch (e) { console.error('View-once placeholder reply failed', e.message); }
@@ -907,7 +918,10 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           }
 
                     // ===== رسالة "مرة واحدة" =====
-          if (mediaType && isViewOnceMsg(msg.message)) {
+           if (mediaType && (isViewOnceMsg(msg.message) || session.pendingVO?.has(msg.key.id))) {
+            // وصل المحتوى: نلغي التنبيه النصي المؤجل
+            const ptV = session.pendingVO?.get(msg.key.id);
+            if (ptV) { clearTimeout(ptV); session.pendingVO.delete(msg.key.id); }
             console.log(`[WA] [${userId}] 👁️ view-once ${mediaType} from ${info.phone} file=${!!mediaPath}`);
             try {
               const st = await getOrCreateSettings(userId);
