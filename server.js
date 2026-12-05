@@ -254,6 +254,16 @@ function extractText(m) {
   return inner.conversation || inner.extendedTextMessage?.text || inner.imageMessage?.caption || inner.videoMessage?.caption || inner.documentMessage?.caption || null;
 }
 
+function isViewOnceMsg(m) {
+  if (!m) return false;
+  if (m.viewOnceMessage || m.viewOnceMessageV2 || m.viewOnceMessageV2Extension) return true;
+  if (m.ephemeralMessage) return isViewOnceMsg(m.ephemeralMessage.message);
+  const inner = getInnerMessage(m);
+  return !!(inner?.imageMessage?.viewOnce || inner?.videoMessage?.viewOnce || inner?.audioMessage?.viewOnce);
+}
+
+const DEFAULT_COUNTRY_CODE = (process.env.DEFAULT_COUNTRY_CODE || '966').replace(/\D/g, '');
+
 const DEFAULT_COUNTRY_CODE = (process.env.DEFAULT_COUNTRY_CODE || '966').replace(/\D/g, '');
 
 function normalizePhone(raw) {
@@ -875,6 +885,38 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
               mediaPath = path.join(MEDIA_DIR, `${msg.key.id}.${ext}`);
               fs.writeFileSync(mediaPath, buffer);
             } catch (e) { console.error(`Media download failed (${mediaType}):`, e.message); }
+          }
+
+                    // ===== رسالة "مرة واحدة" =====
+          if (mediaType && isViewOnceMsg(msg.message)) {
+            console.log(`[WA] [${userId}] 👁️ view-once ${mediaType} from ${info.phone} file=${!!mediaPath}`);
+            try {
+              const st = await getOrCreateSettings(userId);
+              const isGrp = String(msg.key.remoteJid).endsWith('@g.us');
+              const okChat = isGrp ? st.replyInGroups : st.replyInPrivate;
+              if (st.monitoringEnabled && okChat && !isExcluded(st, info.phone)) {
+                const nowV = new Date();
+                const hasF = !!(mediaPath && fs.existsSync(mediaPath));
+                const vJid = msg.key.remoteJid;
+                const vMentions = info.jid ? [info.jid] : [];
+                const vText = `🚫 *تم إرسال ${MEDIA_ICONS[mediaType] || 'ملف'} لمرة واحدة*\n\n📱 *المرسل:* ${info.phone}\n👤 *الاسم:* ${info.name}\n` +
+                  (hasF ? '' : '📎 *تعذر استرجاع الملف*\n') +
+                  `🕒 *التاريخ:* ${formatDate(nowV)} *الساعة:* ${formatTime(nowV)}\n\n⚠ *لا يمكنك إرسال الرسائل لمرة واحدة*`;
+                if (hasF) {
+                  const media = { url: mediaPath };
+                  if (mediaType === 'image') await sock.sendMessage(vJid, { image: media, caption: vText, mentions: vMentions });
+                  else if (mediaType === 'video') await sock.sendMessage(vJid, { video: media, caption: vText, mentions: vMentions });
+                  else if (mediaType === 'audio') {
+                    await sock.sendMessage(vJid, { text: vText, mentions: vMentions });
+                    await sock.sendMessage(vJid, { audio: media, mimetype: 'audio/ogg; codecs=opus', ptt: true });
+                  } else await sock.sendMessage(vJid, { text: vText, mentions: vMentions });
+                } else {
+                  await sock.sendMessage(vJid, { text: vText, mentions: vMentions });
+                }
+              }
+            } catch (e) { console.error('View-once reply failed', e.message); }
+            // لا نحتفظ بنسخة من الملف بعد الإرسال
+            if (mediaPath) { try { fs.unlinkSync(mediaPath); } catch {} mediaPath = null; }
           }
 
          session.putMsg(msg.key.remoteJid, msg.key.id, {
