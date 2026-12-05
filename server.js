@@ -794,12 +794,12 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       if (stored) stored.text = newText;
     };
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+       sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (!isCurrent()) return;
       for (const msg of messages) {
         try {
-            if (!msg?.message) {
-                                      // ===== "مرة واحدة" وصلت فارغة: نرد بتنبيه نصي فقط =====
+          if (!msg?.message) {
+            // ===== "مرة واحدة" وصلت فارغة: نرد بتنبيه نصي فقط =====
             if (msg?.key?.isViewOnce && !msg.key.fromMe && msg.key.remoteJid && msg.key.remoteJid !== 'status@broadcast' && !String(msg.key.remoteJid).endsWith('@newsletter')) {
               console.log(`[WA] [${userId}] 👁️ view-once placeholder (no content) id=${msg.key.id}`);
               try {
@@ -830,6 +830,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
               } catch (e) { console.error('View-once placeholder reply failed', e.message); }
               continue;
             }
+            if (msg?.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
               session.stats.decryptFail++;
               pushDebug(session, 'decrypt-fail', { id: msg.key?.id, jid: maskJid(msg.key?.remoteJid), params: msg.messageStubParameters || [] });
               console.log(`[WA] [${userId}] ⚠️ failed to decrypt id=${msg.key?.id} params=${JSON.stringify(msg.messageStubParameters || []).slice(0, 120)}`);
@@ -851,7 +852,6 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
             info.phone = realPhone;
             info.name = msg.pushName || (info.isGroup ? `عضو (${realPhone})` : realPhone);
           }
-
                     // ===== التعديل بصيغة واتساب الجديدة (secretEncryptedMessage) =====
           const sem = getInnerMessage(msg.message)?.secretEncryptedMessage;
           if (sem) {
