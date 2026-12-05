@@ -799,6 +799,28 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       for (const msg of messages) {
         try {
             if (!msg?.message) {
+                          // ===== "مرة واحدة" وصلت فارغة: نرد بتنبيه نصي فقط =====
+            if (msg?.key?.isViewOnce && !msg.key.fromMe && msg.key.remoteJid && msg.key.remoteJid !== 'status@broadcast' && !String(msg.key.remoteJid).endsWith('@newsletter')) {
+              console.log(`[WA] [${userId}] 👁️ view-once placeholder (no content) id=${msg.key.id}`);
+              try {
+                const dkV = `vo|${msg.key.id}`;
+                if (!session.recentEdits.has(dkV)) {
+                  session.recentEdits.set(dkV, Date.now());
+                  const st = await getOrCreateSettings(userId);
+                  const vJid = msg.key.remoteJid;
+                  const isGrp = String(vJid).endsWith('@g.us');
+                  const okChat = isGrp ? st.replyInGroups : st.replyInPrivate;
+                  const vi = getSenderInfo(msg);
+                  const vPhone = (await withTimeout(resolvePhone(sock, vi.jid, isGrp ? msg.key.participantAlt : msg.key.remoteJidAlt), 2000)) || vi.phone;
+                  if (st.monitoringEnabled && okChat && !isExcluded(st, vPhone)) {
+                    const nowV = new Date();
+                    const vText = `🚫 *تم إرسال رسالة لمرة واحدة*\n\n📱 *المرسل:* ${vPhone}\n👤 *الاسم:* ${msg.pushName || vPhone}\n📎 *تعذر استرجاع الملف*\n🕒 *التاريخ:* ${formatDate(nowV)} *الساعة:* ${formatTime(nowV)}\n\n⚠ *لا يمكنك إرسال الرسائل لمرة واحدة*`;
+                    await sock.sendMessage(vJid, { text: vText, mentions: vi.jid ? [vi.jid] : [] });
+                  }
+                }
+              } catch (e) { console.error('View-once placeholder reply failed', e.message); }
+              continue;
+            }
             if (msg?.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
               session.stats.decryptFail++;
               pushDebug(session, 'decrypt-fail', { id: msg.key?.id, jid: maskJid(msg.key?.remoteJid), params: msg.messageStubParameters || [] });
