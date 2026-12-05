@@ -177,6 +177,11 @@ const storeKey = (jid, id) => `${jid}:${id}`;
 const withTimeout = (p, ms, fallback = null) =>
   Promise.race([p, new Promise((r) => setTimeout(() => r(fallback), ms))]);
 
+const isExcluded = (settings, phone) => {
+  const d = String(phone || '').replace(/\D/g, '');
+  if (d.length < 7) return false;
+  return (settings.excludedNumbers || []).some((n) => n && (d.endsWith(n) || n.endsWith(d)));
+};
 function getInnerMessage(m) {
   if (!m) return m;
   if (m.ephemeralMessage) return getInnerMessage(m.ephemeralMessage.message);
@@ -664,18 +669,18 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
     const MEDIA_ICONS = { image: '📷 صورة', video: '🎥 فيديو', audio: '🎙️ رسالة صوتية', sticker: '🎭 ملصق' };
 
     // ===== تنبيه التعديل =====
-    const handleEdit = async ({ remoteJid, id, newText, senderJid, senderPhone, senderName, source }) => {
-      if (!newText || !remoteJid || !id) {
-        console.log(`[WA] [${userId}] ✏️ edit skipped (${source}): newText=${!!newText} jid=${!!remoteJid} id=${!!id}`);
+        const handleEdit = async (args) => {
+      let { remoteJid, id, newText, senderJid, senderPhone, senderName, source } = args;
+      if (!remoteJid || !id) {
+        console.log(`[WA] [${userId}] ✏️ edit skipped (${source}): no jid/id`);
         return;
       }
-
+      if (!newText) newText = '(تعذر قراءة النص الجديد)';
+      console.log(`[WA] [${userId}] ✏️ handleEdit start via ${source} id=${id}`);
       // ===== فلترة الإعدادات (التعديل) =====
       const settings = await getOrCreateSettings(userId);
       if (!settings.monitoringEnabled) return;
-      const digits = String(senderPhone || '').replace(/\D/g, '');
-      if (settings.excludedNumbers.some(n => digits.endsWith(n) || n.endsWith(digits))) return;
-      
+            if (isExcluded(settings, senderPhone)) return;
       const inGroup = String(remoteJid).endsWith('@g.us');
       const canReplyInChat = inGroup ? settings.replyInGroups : settings.replyInPrivate;
       const canReply = settings.replyOnEdit && canReplyInChat;
@@ -686,12 +691,11 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       const prev = session.recentEdits.get(dk);
       if (prev && t - prev < 30000) return;
       
-      session.recentEdits.set(dk, t);
+            session.recentEdits.set(dk, t);
       if (session.recentEdits.size > 500) session.recentEdits.delete(session.recentEdits.keys().next().value);
 
       const stored = session.getMsg(remoteJid, id);
       if (stored && stored.text === newText) return;
-
       const sJid = stored?.senderJid || senderJid || (String(remoteJid).endsWith('@g.us') ? null : remoteJid);
       const sPhone = stored?.senderPhone || senderPhone || (String(sJid || '').split('@')[0].split(':')[0] || 'unknown');
       const sName = stored?.senderName || senderName || sPhone;
@@ -720,7 +724,18 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       if (!isCurrent()) return;
       for (const msg of messages) {
         try {
-          if (!msg?.message) continue;
+            if (!msg?.message) {
+            if (msg?.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
+              session.stats.decryptFail++;
+              pushDebug(session, 'decrypt-fail', { id: msg.key?.id, jid: maskJid(msg.key?.remoteJid), params: msg.messageStubParameters || [] });
+              console.log(`[WA] [${userId}] ⚠️ failed to decrypt id=${msg.key?.id} params=${JSON.stringify(msg.messageStubParameters || []).slice(0, 120)}`);
+            }
+            continue;
+          }
+          session.stats.upsert++;
+          if (msg.key?.remoteJid !== 'status@broadcast') {
+            pushDebug(session, 'upsert', { type, fromMe: !!msg.key?.fromMe, jid: maskJid(msg.key?.remoteJid), id: msg.key?.id, shape: shape(msg.message) });
+          }
           if (!msg.key?.remoteJid || !msg.key?.id) continue;
           if (msg.key.fromMe) continue;
           if (msg.key.remoteJid === 'status@broadcast') continue;
@@ -781,10 +796,15 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           const { key, update: upd } = update;
           if (!key || !upd) continue;
           const { remoteJid, id } = key;
-          const stored = session.getMsg(remoteJid, id);
-          
-          if (session.ownIds.has(id) || (key.fromMe && !stored)) continue;
+           const stored = session.getMsg(remoteJid, id);
 
+          session.stats.update++;
+          if (upd.message || upd.messageStubType) {
+            console.log(`[WA] [${userId}] update id=${id} fromMe=${key.fromMe} stub=${upd.messageStubType} msgKeys=${upd.message ? Object.keys(upd.message) : null} stored=${!!stored}`);
+            pushDebug(session, 'update', { id, jid: maskJid(remoteJid), fromMe: !!key.fromMe, stub: upd.messageStubType, stored: !!stored, shape: shape(upd.message) });
+          }
+
+          if (session.ownIds.has(id) || (key.fromMe && !stored)) continue;
           const senderJid = stored?.senderJid || key.participant || (String(remoteJid).endsWith('@g.us') ? null : remoteJid);
           const resolvedPhone = stored?.senderPhone ? null : await withTimeout(resolvePhone(sock, senderJid, key.participantAlt || key.remoteJidAlt), 2000);
           const senderPhone = stored?.senderPhone || resolvedPhone || (String(senderJid || '').split('@')[0].split(':')[0] || 'unknown');
@@ -796,7 +816,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           const senderDigits = String(senderPhone || '').replace(/\D/g, '');
           
           if (!settings.monitoringEnabled) continue;
-          if (settings.excludedNumbers.some(n => senderDigits.endsWith(n) || n.endsWith(senderDigits))) continue;
+          if (isExcluded(settings, senderPhone)) continue;
           
           const isGroupChat = String(remoteJid).endsWith('@g.us');
           const canReplyInChat = isGroupChat ? settings.replyInGroups : settings.replyInPrivate;
@@ -857,7 +877,8 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
             if (t && stored?.text && t !== stored.text) newText = t;
           }
 
-          if (newText) {
+          const looksLikeEdit = !!(upd.message?.editedMessage || upd.message?.protocolMessage?.editedMessage);
+          if (newText || looksLikeEdit) {
             await handleEdit({ remoteJid, id, newText, senderJid, senderPhone, senderName, source: 'update' });
           }
         } catch (e) { console.error('messages.update error:', e.message); }
