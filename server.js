@@ -562,7 +562,18 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
         });
     };
 
-    sock.ev.on('creds.update', () => { if (isCurrent()) saveCreds(); });
+       sock.ev.on('creds.update', () => { if (isCurrent()) saveCreds(); });
+
+    // ===== تشخيص مؤقت: سجّل كل الأحداث الواصلة =====
+    sock.ev.process((events) => {
+      if (!isCurrent()) return;
+      const skip = ['creds.update', 'connection.update', 'presence.update', 'chats.update', 'chats.upsert', 'contacts.update', 'contacts.upsert', 'groups.update', 'lid-mapping.update'];
+      for (const name of Object.keys(events)) {
+        if (skip.includes(name)) continue;
+        pushDebug(session, 'raw:' + name, { shape: shape(events[name]) });
+        console.log(`[RAW] [${userId}] event=${name}`);
+      }
+    });
 
     sock.ev.on('connection.update', (upd) => {
       if (!isCurrent()) return;
