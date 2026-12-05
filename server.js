@@ -263,9 +263,6 @@ function isViewOnceMsg(m) {
 }
 
 const DEFAULT_COUNTRY_CODE = (process.env.DEFAULT_COUNTRY_CODE || '966').replace(/\D/g, '');
-
-const DEFAULT_COUNTRY_CODE = (process.env.DEFAULT_COUNTRY_CODE || '966').replace(/\D/g, '');
-
 function normalizePhone(raw) {
   let d = String(raw || '').replace(/\D/g, '');
   if (d.startsWith('00')) d = d.slice(2);
