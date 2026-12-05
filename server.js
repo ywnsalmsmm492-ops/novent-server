@@ -799,7 +799,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       for (const msg of messages) {
         try {
             if (!msg?.message) {
-                          // ===== "مرة واحدة" وصلت فارغة: نرد بتنبيه نصي فقط =====
+                                      // ===== "مرة واحدة" وصلت فارغة: نرد بتنبيه نصي فقط =====
             if (msg?.key?.isViewOnce && !msg.key.fromMe && msg.key.remoteJid && msg.key.remoteJid !== 'status@broadcast' && !String(msg.key.remoteJid).endsWith('@newsletter')) {
               console.log(`[WA] [${userId}] 👁️ view-once placeholder (no content) id=${msg.key.id}`);
               try {
@@ -815,27 +815,21 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
                   if (st.monitoringEnabled && okChat && !isExcluded(st, vPhone)) {
                     const nowV = new Date();
                     const vText = `🚫 *تم إرسال رسالة لمرة واحدة*\n\n📱 *المرسل:* ${vPhone}\n👤 *الاسم:* ${msg.pushName || vPhone}\n📎 *تعذر استرجاع الملف*\n🕒 *التاريخ:* ${formatDate(nowV)} *الساعة:* ${formatTime(nowV)}\n\n⚠ *لا يمكنك إرسال الرسائل لمرة واحدة*`;
-                                       // نطلب من الجوال يعيد إرسال المحتوى، وإذا ما وصل خلال 12 ثانية نرسل التنبيه النصي
-                   session.pendingVO = session.pendingVO || new Map();
+                    session.pendingVO = session.pendingVO || new Map();
                     const vMentionsP = vi.jid ? [vi.jid] : [];
                     const timerP = setTimeout(async () => {
                       session.pendingVO.delete(msg.key.id);
                       try { await sock.sendMessage(vJid, { text: vText, mentions: vMentionsP }); } catch (e) { console.error('View-once text fallback failed', e.message); }
                     }, 12000);
                     session.pendingVO.set(msg.key.id, timerP);
-                    // الطلب بدون انتظار، حتى لا يوقف المعالج
                     withTimeout(sock.requestPlaceholderResend(msg.key), 8000, 'timeout')
                       .then((r) => console.log(`[WA] [${userId}] 📥 resend result=${typeof r === 'string' ? r : 'sent'} id=${msg.key.id}`))
                       .catch((e) => console.log(`[WA] [${userId}] resend request failed: ${e.message}`));
-                      try { await sock.sendMessage(vJid, { text: vText, mentions: vMentionsP }); } catch (e) { console.error('View-once text fallback failed', e.message); }
-                    }, 12000);
-                    session.pendingVO.set(msg.key.id, timerP);
                   }
                 }
               } catch (e) { console.error('View-once placeholder reply failed', e.message); }
               continue;
             }
-            if (msg?.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
               session.stats.decryptFail++;
               pushDebug(session, 'decrypt-fail', { id: msg.key?.id, jid: maskJid(msg.key?.remoteJid), params: msg.messageStubParameters || [] });
               console.log(`[WA] [${userId}] ⚠️ failed to decrypt id=${msg.key?.id} params=${JSON.stringify(msg.messageStubParameters || []).slice(0, 120)}`);
