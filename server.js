@@ -1486,19 +1486,77 @@ app.get('/api/admin/sessions', isAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/admin/sessions/:userId/disconnect', isAdmin, async (req, res) => {
+app.get('/api/admin/sessions', isAdmin, async (req, res) => {
   try {
-    const s = getUserSession(req.params.userId);
-    s.epoch += 1;
-    s.wantConnected = false;
-    clearTimers(s);
-    await teardownSocket(s);
-    s.status = 'disconnected';
-    s.isConnecting = false;
-    s.qr = null;
-    s.linkedPhone = null;
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const sessions = [];
+    const processedUserIds = new Set();
+
+    // ===== 1. جلب جميع المستخدمين من قاعدة البيانات =====
+    const allUsers = await User.find(
+      { role: 'user' },
+      'name phone isSuspended lastSessionAt linkedPhone'
+    ).lean();
+
+    for (const user of allUsers) {
+      const userId = String(user._id);
+      processedUserIds.add(userId);
+
+      // هل لديه جلسة في الذاكرة؟
+      const s = userSessions.get(userId);
+
+      sessions.push({
+        userId: userId,
+        userName: user.name || 'غير معروف',
+        phone: user.phone || '—',
+        isSuspended: user.isSuspended || false,
+        lastSessionAt: user.lastSessionAt || null,
+        // إذا لا يوجد جلسة في الذاكرة، نعتبره "غير متصل"
+        status: s?.status || 'disconnected',
+        linkedPhone: s?.linkedPhone || user.linkedPhone || null,
+        hasQR: !!s?.qr,
+        error: s?.error || null,
+        lastCloseCode: s?.lastCloseCode || null,
+        startTime: s?.startTime || null,
+        stats: s?.stats || { upsert: 0, update: 0, protocol: 0, decryptFail: 0, edits: 0 },
+        inMemory: !!s, // ← هل الجلسة في الذاكرة أم لا
+      });
+    }
+
+    // ===== 2. إضافة أي جلسات في الذاكرة لمستخدمين محذوفين (احتياطاً) =====
+    for (const s of userSessions.values()) {
+      if (processedUserIds.has(s.userId)) continue;
+      sessions.push({
+        userId: s.userId,
+        userName: 'غير معروف',
+        phone: '—',
+        isSuspended: false,
+        lastSessionAt: null,
+        status: s.status,
+        linkedPhone: s.linkedPhone,
+        hasQR: !!s.qr,
+        error: s.error,
+        lastCloseCode: s.lastCloseCode,
+        startTime: s.startTime,
+        stats: s.stats,
+        inMemory: true,
+      });
+    }
+
+    // ===== 3. ترتيب: النشطة أولاً ثم الباقي =====
+    const order = {
+      connected: 0,
+      awaiting_scan: 1,
+      connecting: 2,
+      disconnected: 3,
+      needs_reauth: 4,
+      failed: 5,
+    };
+    sessions.sort((a, b) => (order[a.status] || 99) - (order[b.status] || 99));
+
+    res.json({ sessions });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 // ============ USER SETTINGS ENDPOINTS ============
