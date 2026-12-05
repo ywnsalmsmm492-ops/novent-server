@@ -779,7 +779,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       // إرسال الرد للواتساب فقط إذا كان مسموحاً
       if (canReply) {
         try {
-          const replyText = `🚫 *تم تعديل رسالة من المحادثة*\n\n📱 *المرسل:* ${sPhone}\n👤 *الاسم:* ${sName}\n✉ *الرسالة قبل التعديل:* ${oldText}\n📝 *بعد التعديل:* ${newText}\n🕒 *التاريخ:* ${formatDate(now)} *الساعة:* ${formatTime(now)}\n\n⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
+       const replyText = `🚫 *تم تعديل رسالة من المحادثة*\n\n📱 *المرسل:* ${sPhone}\n👤 *الاسم:* ${sName}\n✉ *الرسالة قبل التعديل:* ${oldText}\n🕒 *التاريخ:* ${formatDate(now)} *الساعة:* ${formatTime(now)}\n\n⚠ *لا يمكنك تعديل الرسائل بعد إرسالها*`;
           await sock.sendMessage(remoteJid, { text: replyText, mentions });
         } catch (e) { console.error('Edit reply failed', e); }
       }
