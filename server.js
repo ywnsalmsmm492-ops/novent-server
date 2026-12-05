@@ -182,6 +182,62 @@ const isExcluded = (settings, phone) => {
   if (d.length < 7) return false;
   return (settings.excludedNumbers || []).some((n) => n && (d.endsWith(n) || n.endsWith(d)));
 };
+
+// ===== فك تشفير التعديل بصيغة واتساب الجديدة =====
+const crypto = require('crypto');
+
+const nonAD = (j) => {
+  const s = String(j || '');
+  if (!s.includes('@')) return '';
+  const [u, d] = s.split('@');
+  return `${u.split(':')[0]}@${d}`;
+};
+
+const hkdf32 = (secret, info) => {
+  const prk = crypto.createHmac('sha256', Buffer.alloc(32)).update(secret).digest();
+  return crypto.createHmac('sha256', prk).update(Buffer.concat([info, Buffer.from([1])])).digest();
+};
+
+function decryptSecretEdit(sem, secret, origId, origJids, modJids) {
+  try {
+    if (!secret || !sem?.encPayload || !sem?.encIv || !origId) return null;
+    const payload = Buffer.from(sem.encPayload);
+    const iv = Buffer.from(sem.encIv);
+    if (payload.length <= 16) return null;
+    const ct = payload.subarray(0, payload.length - 16);
+    const tag = payload.subarray(payload.length - 16);
+    const secretBuf = Buffer.from(secret);
+    const useCases = ['Message Edit', 'Edit', 'Secret Encrypted Message', 'Message Secret'];
+    for (const uc of useCases) {
+      for (const os of origJids) {
+        for (const md of modJids) {
+          const key = hkdf32(secretBuf, Buffer.from(origId + os + md + uc));
+          for (const aad of [null, Buffer.from(`${origId}\u0000${md}`)]) {
+            try {
+              const d = crypto.createDecipheriv('aes-256-gcm', key, iv);
+              d.setAuthTag(tag);
+              if (aad) d.setAAD(aad);
+              const out = Buffer.concat([d.update(ct), d.final()]);
+              return { out, uc, aad: !!aad };
+            } catch {}
+          }
+        }
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function textFromDecrypted(out) {
+  try { const m = proto.Message.decode(out); const t = extractText(m) || findEditedText(m); if (t) return t; } catch {}
+  try { const p = proto.Message.ProtocolMessage.decode(out); const t = findEditedText(p); if (t) return t; } catch {}
+  try {
+    const runs = out.toString('utf8').match(/[\p{L}\p{N}\p{P}\p{S}\p{Zs}]{2,}/gu) || [];
+    runs.sort((a, b) => b.length - a.length);
+    return runs[0] || null;
+  } catch {}
+  return null;
+}
 function getInnerMessage(m) {
   if (!m) return m;
   if (m.ephemeralMessage) return getInnerMessage(m.ephemeralMessage.message);
@@ -759,6 +815,34 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
             info.name = msg.pushName || (info.isGroup ? `عضو (${realPhone})` : realPhone);
           }
 
+                    // ===== التعديل بصيغة واتساب الجديدة (secretEncryptedMessage) =====
+          const sem = getInnerMessage(msg.message)?.secretEncryptedMessage;
+          if (sem) {
+            const origId = sem.targetMessageKey?.id;
+            console.log(`[WA] [${userId}] 🔐 secretEncryptedMessage type=${sem.secretEncType} target=${origId}`);
+            pushDebug(session, 'secret-enc', { secretEncType: sem.secretEncType, target: origId, stored: !!session.getMsg(msg.key.remoteJid, origId) });
+            if (origId && sem.secretEncType !== 1) {
+              const orig = session.getMsg(msg.key.remoteJid, origId);
+              let newText = null;
+              if (orig?.msgSecret) {
+                const uniq = (arr) => [...new Set(arr.map(nonAD).filter(Boolean))];
+                const origJids = uniq([orig.senderJid, orig.origKey?.remoteJid, orig.origKey?.remoteJidAlt, orig.origKey?.participant, orig.origKey?.participantAlt]);
+                const modJids = uniq([msg.key.remoteJid, msg.key.remoteJidAlt, msg.key.participant, msg.key.participantAlt, info.jid]);
+                const dec = decryptSecretEdit(sem, orig.msgSecret, origId, origJids, modJids);
+                if (dec) {
+                  newText = textFromDecrypted(dec.out);
+                  console.log(`[WA] [${userId}] 🔓 secret-edit decrypted (useCase=${dec.uc}, aad=${dec.aad}) text=${!!newText}`);
+                } else {
+                  console.log(`[WA] [${userId}] 🔒 secret-edit decrypt failed (tried ${origJids.length}x${modJids.length} jid combos)`);
+                }
+              } else {
+                console.log(`[WA] [${userId}] 🔒 secret-edit: original message/secret not stored`);
+              }
+              await handleEdit({ remoteJid: msg.key.remoteJid, id: origId, newText, senderJid: info.jid, senderPhone: info.phone, senderName: info.name, source: 'secret-edit' });
+            }
+            continue;
+          }
+
           const edit = getEditInfo(msg.message);
           if (edit) {
             const age = Date.now() / 1000 - toSeconds(msg.messageTimestamp);
@@ -793,8 +877,10 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
             } catch (e) { console.error(`Media download failed (${mediaType}):`, e.message); }
           }
 
-          session.putMsg(msg.key.remoteJid, msg.key.id, {
+         session.putMsg(msg.key.remoteJid, msg.key.id, {
             rawMessage: msg.message, text, senderName: info.name, senderPhone: info.phone, senderJid: info.jid, mediaType, mediaPath, timestamp: Date.now(),
+            msgSecret: msg.message?.messageContextInfo?.messageSecret || inner?.messageContextInfo?.messageSecret || null,
+            origKey: { remoteJid: msg.key.remoteJid, remoteJidAlt: msg.key.remoteJidAlt, participant: msg.key.participant, participantAlt: msg.key.participantAlt },
           });
         } catch (e) { console.error('messages.upsert error:', e.message); }
       }
