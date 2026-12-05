@@ -1462,29 +1462,6 @@ app.post('/api/admin/users/:id/suspend', isAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.get('/api/admin/sessions', isAdmin, async (req, res) => {
-  try {
-    const sessions = [];
-    for (const s of userSessions.values()) {
-      const user = await User.findById(s.userId, 'name phone isSuspended lastSessionAt linkedPhone').lean();
-      sessions.push({
-        userId: s.userId,
-        userName: user?.name || 'غير معروف',
-        phone: user?.phone || '—',
-        isSuspended: user?.isSuspended || false,
-        lastSessionAt: user?.lastSessionAt || null,
-        status: s.status,
-        linkedPhone: s.linkedPhone,
-        hasQR: !!s.qr,
-        error: s.error,
-        lastCloseCode: s.lastCloseCode,
-        startTime: s.startTime,
-        stats: s.stats,
-      });
-    }
-    res.json({ sessions });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
 
 app.get('/api/admin/sessions', isAdmin, async (req, res) => {
   try {
