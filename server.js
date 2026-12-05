@@ -816,14 +816,17 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
                     const nowV = new Date();
                     const vText = `🚫 *تم إرسال رسالة لمرة واحدة*\n\n📱 *المرسل:* ${vPhone}\n👤 *الاسم:* ${msg.pushName || vPhone}\n📎 *تعذر استرجاع الملف*\n🕒 *التاريخ:* ${formatDate(nowV)} *الساعة:* ${formatTime(nowV)}\n\n⚠ *لا يمكنك إرسال الرسائل لمرة واحدة*`;
                                        // نطلب من الجوال يعيد إرسال المحتوى، وإذا ما وصل خلال 12 ثانية نرسل التنبيه النصي
-                    session.pendingVO = session.pendingVO || new Map();
-                    try {
-                      await sock.requestPlaceholderResend(msg.key);
-                      console.log(`[WA] [${userId}] 📥 resend requested for view-once id=${msg.key.id}`);
-                    } catch (e) { console.log(`[WA] [${userId}] resend request failed: ${e.message}`); }
+                   session.pendingVO = session.pendingVO || new Map();
                     const vMentionsP = vi.jid ? [vi.jid] : [];
                     const timerP = setTimeout(async () => {
                       session.pendingVO.delete(msg.key.id);
+                      try { await sock.sendMessage(vJid, { text: vText, mentions: vMentionsP }); } catch (e) { console.error('View-once text fallback failed', e.message); }
+                    }, 12000);
+                    session.pendingVO.set(msg.key.id, timerP);
+                    // الطلب بدون انتظار، حتى لا يوقف المعالج
+                    withTimeout(sock.requestPlaceholderResend(msg.key), 8000, 'timeout')
+                      .then((r) => console.log(`[WA] [${userId}] 📥 resend result=${typeof r === 'string' ? r : 'sent'} id=${msg.key.id}`))
+                      .catch((e) => console.log(`[WA] [${userId}] resend request failed: ${e.message}`));
                       try { await sock.sendMessage(vJid, { text: vText, mentions: vMentionsP }); } catch (e) { console.error('View-once text fallback failed', e.message); }
                     }, 12000);
                     session.pendingVO.set(msg.key.id, timerP);
