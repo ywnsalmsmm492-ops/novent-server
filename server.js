@@ -178,6 +178,7 @@ const userSettingsSchema = new mongoose.Schema({
   replyOnSticker: { type: Boolean, default: true },
   replyOnAudio: { type: Boolean, default: true },
   excludedNumbers: [{ type: String }],
+  excludedGroups: [{ type: String }],
   updatedAt: { type: Date, default: Date.now },
 });
 const UserSettings = mongoose.model('UserSettings', userSettingsSchema);
@@ -245,6 +246,22 @@ function decryptSecretEdit(sem, secret, origId, origJids, modJids) {
   } catch {}
   return null;
 }
+// دالة للتحقق مما إذا كان المستخدم مشتركاً
+async function checkUserActive(userId) {
+    try {
+        const user = await User.findById(userId);
+        if (!user || !user.subscriptionEndDate) return false;
+        return new Date(user.subscriptionEndDate) > new Date();
+    } catch (e) {
+        return false;
+    }
+}
+
+// دالة لفحص إذا كانت المجموعة مستثناة
+const isGroupExcluded = (settings, remoteJid) => {
+    if (!remoteJid || !remoteJid.endsWith('@g.us')) return false;
+    return (settings.excludedGroups || []).includes(remoteJid);
+};
 
 function textFromDecrypted(out) {
   try { const m = proto.Message.decode(out); const t = extractText(m) || findEditedText(m); if (t) return t; } catch {}
@@ -789,7 +806,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       const settings = await getOrCreateSettings(userId);
       if (!settings.monitoringEnabled) return;
       if (isExcluded(settings, senderPhone)) return;
-
+      if (isGroupExcluded(settings, remoteJid)) return;
       const stored = session.getMsg(remoteJid, id);
       if (stored && stored.text === newText) return;
 
@@ -832,14 +849,60 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       if (stored) stored.text = newText;
     };
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+          sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (!isCurrent()) return;
+      
+      // ===== التحقق من صلاحية الاشتراك (مرة واحدة فقط) =====
+      const isActive = await checkUserActive(userId);
+      if (!isActive) {
+          console.log(`[WA] [${userId}] 🛑 Subscription expired. Ignoring message.`);
+          return; 
+      }
+      
+      // نبدأ في قراءة الرسائل (حلقة for واحدة فقط)
       for (const msg of messages) {
         try {
           if (!msg?.message) {
             // ===== "مرة واحدة" وصلت فارغة: نطلب إعادة الإرسال ثم نرد بنص احتياطي =====
             if (msg?.key?.isViewOnce && !msg.key.fromMe && msg.key.remoteJid && msg.key.remoteJid !== 'status@broadcast' && !String(msg.key.remoteJid).endsWith('@newsletter')) {
               console.log(`[WA] [${userId}] 👁️ view-once placeholder (no content) id=${msg.key.id}`);
+              try {
+                const dkV = `vo|${msg.key.id}`;
+                if (!session.recentEdits.has(dkV)) {
+                  session.recentEdits.set(dkV, Date.now());
+                  const st = await getOrCreateSettings(userId);
+                  const vJid = msg.key.remoteJid;
+                  const isGrp = String(vJid).endsWith('@g.us');
+                  const okChat = isGrp ? st.replyInGroups : st.replyInPrivate;
+                  const vi = getSenderInfo(msg);
+                  const vPhone = (await withTimeout(resolvePhone(sock, vi.jid, isGrp ? msg.key.participantAlt : msg.key.remoteJidAlt), 2000)) || vi.phone;
+                  if (st.monitoringEnabled && okChat && !isExcluded(st, vPhone)) {
+                    const nowV = new Date();
+                    const vText = `🚫 *تم إرسال رسالة لمرة واحدة*\n\n📱 *المرسل:* ${vPhone}\n👤 *الاسم:* ${msg.pushName || vPhone}\n📎 *تعذر استرجاع الملف*\n🕒 *التاريخ:* ${formatDate(nowV)} *الساعة:* ${formatTime(nowV)}\n\n⚠ *لا يمكنك إرسال الرسائل لمرة واحدة*`;
+                    const vMentionsP = vi.jid ? [vi.jid] : [];
+                    const timerP = setTimeout(async () => {
+                      session.pendingVO.delete(msg.key.id);
+                      try { await sock.sendMessage(vJid, { text: vText, mentions: vMentionsP }); } catch (e) { console.error('View-once text fallback failed', e.message); }
+                    }, 12000);
+                    session.pendingVO.set(msg.key.id, timerP);
+                    withTimeout(sock.requestPlaceholderResend(msg.key), 8000, 'timeout')
+                      .then((r) => console.log(`[WA] [${userId}] 📥 resend result=${typeof r === 'string' ? r : 'sent'} id=${msg.key.id}`))
+                      .catch((e) => console.log(`[WA] [${userId}] resend request failed: ${e.message}`));
+                  }
+                }
+              } catch (e) { console.error('View-once placeholder reply failed', e.message); }
+              continue;
+            }
+            if (msg?.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
+              session.stats.decryptFail++;
+              pushDebug(session, 'decrypt-fail', { id: msg.key?.id, jid: maskJid(msg.key?.remoteJid), params: msg.messageStubParameters || [] });
+              console.log(`[WA] [${userId}] ⚠️ failed to decrypt id=${msg.key?.id} params=${JSON.stringify(msg.messageStubParameters || []).slice(0, 120)}`);
+            }
+            continue;
+          }
+          
+          // هنا يكمل باقي الكود الخاص بك (الخاص بمعالجة الصور، الفيديو، التعديل، إلخ...)
+          // لا تفتح حلقة for جديدة هنا أبداً.
               try {
                 const dkV = `vo|${msg.key.id}`;
                 if (!session.recentEdits.has(dkV)) {
@@ -1010,8 +1073,14 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       }
     });
 
-    sock.ev.on('messages.update', async (updates) => {
+        sock.ev.on('messages.update', async (updates) => {
       if (!isCurrent()) return;
+      
+      // ===== التحقق من صلاحية الاشتراك =====
+      const isActive = await checkUserActive(userId);
+      if (!isActive) return;
+      
+      for (const update of updates) {
       for (const update of updates) {
         try {
           const { key, update: upd } = update;
@@ -1035,6 +1104,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           const settings = await getOrCreateSettings(userId);
           if (!settings.monitoringEnabled) continue;
           if (isExcluded(settings, senderPhone)) continue;
+          if (isGroupExcluded(settings, remoteJid)) return;
 
           const isGroupChat = String(remoteJid).endsWith('@g.us');
           const canReplyInChat = isGroupChat ? settings.replyInGroups : settings.replyInPrivate;
@@ -1588,18 +1658,30 @@ app.get('/api/user/settings', isUser, async (req, res) => {
 app.put('/api/user/settings', isUser, async (req, res) => {
   try {
     const allowed = ['monitoringEnabled', 'replyOnDelete', 'replyOnEdit',
-                     'replyInGroups', 'replyInPrivate', 'excludedNumbers',
+                     'replyInGroups', 'replyInPrivate', 'excludedNumbers', 
+                     'excludedGroups', // <--- 1. أضفنا هذا الحقل هنا
                      'replyOnImage', 'replyOnVideo', 'replyOnSticker', 'replyOnAudio'];
 
     const update = {};
     for (const k of allowed) {
       if (req.body[k] !== undefined) update[k] = req.body[k];
     }
+
+    // تنظيف الأرقام المستثناة
     if (update.excludedNumbers) {
       update.excludedNumbers = update.excludedNumbers
         .map(n => String(n).replace(/\D/g, ''))
         .filter(n => n.length >= 10);
     }
+
+    // <--- 2. تنظيف المجموعات المستثناة
+    if (update.excludedGroups) {
+      update.excludedGroups = update.excludedGroups
+        .map(g => String(g).trim())
+        .filter(g => g.endsWith('@g.us')); // التأكد من أن المعرف صحيح وينتهي بـ @g.us
+    }
+    // ---------------------------------------------------
+
     update.updatedAt = new Date();
     const s = await UserSettings.findOneAndUpdate(
       { userId: String(req.user.id) },
@@ -1609,7 +1691,6 @@ app.put('/api/user/settings', isUser, async (req, res) => {
     res.json({ success: true, settings: s });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
-
 // ============ BROADCAST ============
 app.get('/api/admin/broadcast/preview', isAdmin, async (req, res) => {
   try {
@@ -1697,6 +1778,31 @@ function startSupervisor() {
 (async () => {
   await loadBaileys();
   console.log('[WA] Baileys version:', getBaileysVersion());
+  // فحص الاشتراكات المنتهية وإرسال إشعار
+setInterval(async () => {
+    try {
+        const now = new Date();
+        // جلب المستخدمين الذين انتهى اشتراكهم في آخر 24 ساعة فقط (لتجنب الإزعاج)
+        const expiredUsers = await User.find({
+            role: 'user',
+            subscriptionEndDate: { $lt: now, $gt: new Date(now.getTime() - 24 * 60 * 60 * 1000) }
+        });
+
+        for (const u of expiredUsers) {
+            // تأكد أننا لم نرسل له إشعار انتهاء سابقاً
+            const existing = await Notification.findOne({ userId: String(u._id), type: 'subscription_expired' });
+            if (!existing) {
+                await Notification.create({
+                    userId: String(u._id),
+                    type: 'subscription_expired',
+                    title: 'انتهى الاشتراك',
+                    body: 'لقد انتهت صلاحية اشتراكك. يرجى التواصل مع الإدارة للتجديد.'
+                });
+                console.log(`[NOTIFY] Sent expiration notice to ${u.phone}`);
+            }
+        }
+    } catch (e) { console.error('Expiration check failed:', e.message); }
+}, 15 * 60 * 1000); // كل 15 دقيقة
   app.listen(PORT, () => console.log('🚀 NOVENT V26.10 running on port ' + PORT));
   startSupervisor();
   restoreSessions().catch((e) => console.error('restoreSessions failed:', e.message));
