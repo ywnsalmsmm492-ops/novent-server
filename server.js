@@ -249,6 +249,8 @@ function getInnerMessage(m) {
   if (m.viewOnceMessage) return getInnerMessage(m.viewOnceMessage.message);
   if (m.viewOnceMessageV2Extension) return getInnerMessage(m.viewOnceMessageV2Extension.message);
   if (m.documentWithCaptionMessage) return getInnerMessage(m.documentWithCaptionMessage.message);
+  if (m.lottieStickerMessage?.message) return getInnerMessage(m.lottieStickerMessage.message);
+  if (m.associatedChildMessage?.message) return getInnerMessage(m.associatedChildMessage.message);
   return m;
 }
 
@@ -912,10 +914,11 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           else if (inner.stickerMessage) { mediaType = 'sticker'; ext = 'webp'; }
 
           let mediaPath = null;
-          if (mediaType) {
+          const isLottieSticker = !!(msg.message?.lottieStickerMessage || inner?.stickerMessage?.isLottie);
+          if (mediaType && !isLottieSticker) {
             try {
-              const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-              mediaPath = path.join(MEDIA_DIR, `${msg.key.id}.${ext}`);
+              const dlMsg = (inner && inner !== msg.message) ? { key: msg.key, message: inner } : msg;
+              const buffer = await downloadMediaMessage(dlMsg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
               fs.writeFileSync(mediaPath, buffer);
             } catch (e) { console.error(`Media download failed (${mediaType}):`, e.message); }
           }
