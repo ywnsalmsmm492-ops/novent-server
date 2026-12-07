@@ -1157,6 +1157,25 @@ app.post('/api/admin/sessions/:userId/disconnect', isAdmin, async (req, res) => 
   try { const s = getUserSession(req.params.userId); s.epoch += 1; s.wantConnected = false; clearTimers(s); await teardownSocket(s); s.status = 'disconnected'; s.isConnecting = false; s.qr = null; s.linkedPhone = null; res.json({ success: true }); } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// ... (الكود السابق الخاص بك) ...
+
+// ✅ راوت جديد: جلب مجموعات واتساب الخاصة بالمستخدم
+app.get('/api/user/groups', isUser, async (req, res) => {
+  try {
+    const s = getUserSession(req.user.id);
+    if (!s || s.status !== 'connected' || !s.sock)
+      return res.status(400).json({ message: 'جلسة الواتساب غير متصلة — يرجى ربط الواتساب أولاً' });
+
+    const groups = await s.sock.groupFetchAllParticipating();
+    const list = Object.values(groups || {}).map(g => ({
+      id: g.id,
+      subject: g.subject || 'بدون اسم',
+      participants: g.participants?.length || 0
+    }));
+    res.json({ groups: list });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 // ============ SETTINGS & BROADCAST ============
 app.get('/api/user/settings', isUser, async (req, res) => { try { const s = await getOrCreateSettings(req.user.id); res.json({ settings: s }); } catch (e) { res.status(500).json({ error: e.message }); } });
 app.put('/api/user/settings', isUser, async (req, res) => {
