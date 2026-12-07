@@ -974,6 +974,8 @@ app.post('/api/admin/renew', isAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// (تم حذف reset-subscription و set-days من هنا لأنها موجودة في قسم USER MANAGEMENT)
+
 app.post('/api/admin/reset-password', isAdmin, async (req, res) => {
   try {
     const { phone, newPassword } = req.body;
@@ -993,7 +995,6 @@ app.post('/api/admin/plans/update', isAdmin, async (req, res) => {
         res.json({ success: true, message: 'تم تحديث السعر بنجاح' });
     } catch (e) { res.status(500).json({ error: e.message }); }
 });
-
 // ============ USER MANAGEMENT ============
 app.get('/api/admin/users/:id', isAdmin, async (req, res) => {
   try { const user = await User.findById(req.params.id, '-password').lean(); if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' }); const s = getUserSession(req.params.id); res.json({ user, session: { status: s.status, linkedPhone: s.linkedPhone, hasQR: !!s.qr, error: s.error, lastCloseCode: s.lastCloseCode, startTime: s.startTime } }); } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1011,6 +1012,131 @@ app.post('/api/admin/users/:id/suspend', isAdmin, async (req, res) => {
     res.json({ success: true, user: { id: user._id, name: user.name, phone: user.phone, isSuspended: user.isSuspended } });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
+
+// ✅ جديد: حذف الاشتراك نهائياً
+app.post('/api/admin/users/:id/reset-subscription', isAdmin, async (req, res) => {
+  try {
+    const user = await User.findById(req.params.id);
+    if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
+
+    user.subscriptionEndDate = null;
+    await user.save();
+
+    const uid = String(user._id);
+    if (userSessions.has(uid)) {
+      const s = userSessions.get(uid);
+      s.epoch += 1; s.wantConnected = false; clearTimers(s);
+      await teardownSocket(s);
+      s.status = 'disconnected'; s.isConnecting = false; s.qr = null;
+      s.error = 'تم حذف الاشتراك بواسطة الإدارة.';
+    }
+
+    try {
+      await Notification.create({
+        userId: uid, type: 'subscription_deleted',
+        title: 'تم إلغاء اشتراكك',
+        body: 'تم حذف الاشتراك بواسطة الإدارة. يرجى التواصل للتجديد.'
+      });
+    } catch {}
+
+    res.json({ success: true, message: 'تم حذف الاشتراك وإيقاف الجلسة' });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ✅ جديد: تعيين عدد أيام محدد (بدلاً من التجديد التراكمي)
+app.post('/api/admin/users/:id/set-days', isAdmin, async (req, res) => {
+  try {
+    const n = parseInt(req.body.days, 10);
+    if (isNaN(n) || n < 0 || n > 3650)
+      return res.status(400).json({ message: 'المدة يجب أن تكون بين 0 و 3650 يوم' });
+
+    const user = await User.findById(req.params.id);
+    if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
+
+    if (n === 0) {
+      user.subscriptionEndDate = null;
+    } else {
+      const target = new Date();
+      target.setDate(target.getDate() + n);
+      user.subscriptionEndDate = target;
+    }
+    await user.save();
+
+    const uid = String(user._id);
+    if (n === 0 && userSessions.has(uid)) {
+      const s = userSessions.get(uid);
+      s.epoch += 1; s.wantConnected = false; clearTimers(s);
+      await teardownSocket(s);
+      s.status = 'disconnected'; s.isConnecting = false; s.qr = null;
+    }
+
+    res.json({ success: true, newDate: user.subscriptionEndDate, message: `تم تعيين المتبقي إلى ${n} يوم` });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ✅ جديد: جلب استثناءات مستخدم
+app.get('/api/admin/users/:id/exclusions', isAdmin, async (req, res) => {
+  try {
+    const s = await getOrCreateSettings(req.params.id);
+    res.json({
+      excludedNumbers: s.excludedNumbers || [],
+      excludedGroups:  s.excludedGroups  || []
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ✅ جديد: إضافة/حذف استثناء (رقم أو مجموعة)
+app.post('/api/admin/users/:id/exclusions', isAdmin, async (req, res) => {
+  try {
+    const { type, action, value } = req.body;
+    if (!['number','group'].includes(type))   return res.status(400).json({ message: 'نوع غير صالح' });
+    if (!['add','remove'].includes(action))   return res.status(400).json({ message: 'إجراء غير صالح' });
+
+    let normalized;
+    if (type === 'number') {
+      normalized = normalizePhone(value);
+      if (normalized.length < 7 || normalized.length > 15)
+        return res.status(400).json({ message: 'رقم غير صالح' });
+    } else {
+      normalized = String(value || '').trim();
+      if (!normalized.endsWith('@g.us'))
+        return res.status(400).json({ message: 'معرف المجموعة يجب أن ينتهي بـ @g.us' });
+    }
+
+    const s = await getOrCreateSettings(req.params.id);
+    const field = type === 'number' ? 'excludedNumbers' : 'excludedGroups';
+    let list = s[field] || [];
+
+    if (action === 'add') {
+      if (!list.includes(normalized)) list.push(normalized);
+    } else {
+      list = list.filter(x => x !== normalized);
+    }
+    s[field] = list;
+    s.updatedAt = new Date();
+    await s.save();
+
+    res.json({ success: true, [field]: list });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ✅ جديد: جلب مجموعات واتساب للمستخدم من جلسته النشطة
+app.get('/api/admin/users/:id/groups', isAdmin, async (req, res) => {
+  try {
+    const s = userSessions.get(String(req.params.id));
+    if (!s || s.status !== 'connected' || !s.sock)
+      return res.status(400).json({ message: 'جلسة المستخدم غير متصلة — لا يمكن جلب المجموعات' });
+
+    const groups = await s.sock.groupFetchAllParticipating();
+    const list = Object.values(groups || {}).map(g => ({
+      id: g.id,
+      subject: g.subject || 'بدون اسم',
+      participants: g.participants?.length || 0
+    }));
+    res.json({ groups: list });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 
 app.get('/api/admin/sessions', isAdmin, async (req, res) => {
   try {
@@ -1037,8 +1163,24 @@ app.put('/api/user/settings', isUser, async (req, res) => {
   try {
     const allowed = ['monitoringEnabled', 'replyOnDelete', 'replyOnEdit', 'replyInGroups', 'replyInPrivate', 'excludedNumbers', 'excludedGroups', 'replyOnImage', 'replyOnVideo', 'replyOnSticker', 'replyOnAudio'];
     const update = {}; for (const k of allowed) { if (req.body[k] !== undefined) update[k] = req.body[k]; }
-    if (update.excludedNumbers) { update.excludedNumbers = update.excludedNumbers.map(n => String(n).replace(/\D/g, '')).filter(n => n.length >= 10); }
-    if (update.excludedGroups) { update.excludedGroups = update.excludedGroups.map(g => String(g).trim()).filter(g => g.endsWith('@g.us')); }
+   if (update.excludedNumbers !== undefined) {
+  let raw = update.excludedNumbers;
+  if (typeof raw === 'string') raw = raw.split(/[\s,;]+/); // يقبل نص مفصول بفواصل
+  if (!Array.isArray(raw)) raw = [];
+  const normalized = raw
+    .map(n => normalizePhone(n))                       // يستخدم نفس توحيد normalizePhone
+    .filter(n => n.length >= 7 && n.length <= 15);
+  update.excludedNumbers = [...new Set(normalized)];   // إزالة التكرار
+}
+if (update.excludedGroups !== undefined) {
+  let raw = update.excludedGroups;
+  if (typeof raw === 'string') raw = raw.split(/[\s,;]+/);
+  if (!Array.isArray(raw)) raw = [];
+  const normalized = raw
+    .map(g => String(g || '').trim())
+    .filter(g => g.endsWith('@g.us'));
+  update.excludedGroups = [...new Set(normalized)];
+}
     update.updatedAt = new Date(); const s = await UserSettings.findOneAndUpdate({ userId: String(req.user.id) }, { $set: update }, { new: true, upsert: true });
     res.json({ success: true, settings: s });
   } catch (e) { res.status(500).json({ error: e.message }); }
