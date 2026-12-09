@@ -381,6 +381,15 @@ async function migrateDeviceIfNeeded(userId, deviceId, deviceInfo, req) {
         approvedAt: new Date(),
       });
       console.log(`[MIGRATE] ✅ Auto-trusted first device for user ${userId}`);
+          // 🔔 إرسال إشعار بوجود جهاز جديد
+    try {
+      await Notification.create({
+        userId: String(userId),
+        type: 'device_pending',
+        title: 'جهاز جديد يطلب التصريح 🚨',
+        body: `محاولة دخول من جهاز جديد (${deviceInfo.name || 'غير معروف'}). يرجى الدخول لإدارته.`
+      });
+    } catch (e) {}
       return { migrated: true, status: 'trusted' };
     }
     
@@ -1054,14 +1063,22 @@ app.post('/api/user/devices/:deviceId/approve', isUser, async (req, res) => {
       return res.status(400).json({ message: 'وصلت للحد الأقصى (3 أجهزة). احذف جهازاً أولاً.' });
     }
     
-    device.status = 'trusted';
+       device.status = 'trusted';
     device.approvedBy = 'owner';
     device.approvedAt = new Date();
     await device.save();
     
+    // 🔔 إرسال إشعار بالتصريح
+    try {
+      await Notification.create({
+        userId: String(req.user.id),
+        type: 'device_approved',
+        title: 'تم تصريح جهاز ✅',
+        body: `تمت الموافقة على دخول الجهاز (${device.deviceName}) لحسابك.`
+      });
+    } catch (e) {}
+
     res.json({ success: true, message: 'تم ترخيص الجهاز بنجاح', device });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
 
 // 3. إيقاف جهاز موثوق
 app.post('/api/user/devices/:deviceId/revoke', isUser, async (req, res) => {
