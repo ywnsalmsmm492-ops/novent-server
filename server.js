@@ -135,6 +135,28 @@ const userSchema = new mongoose.Schema({
 });
 const User = mongoose.model('User', userSchema);
 
+// ═══════════════════════════════════════════════════════════════
+// 🔐 DEVICES MODEL — حفظ الأجهزة المصرح بها
+// ═══════════════════════════════════════════════════════════════
+const deviceSchema = new mongoose.Schema({
+  userId:       { type: String, required: true, index: true },   // صاحب الجهاز
+  deviceId:     { type: String, required: true },                // بصمة فريدة للجهاز
+  deviceName:   { type: String, default: 'جهاز غير معروف' },     // "Samsung Galaxy A52"
+  deviceModel:  { type: String, default: null },                 // "SM-A525F"
+  osVersion:    { type: String, default: null },                 // "Android 14"
+  ip:           { type: String, default: null },                 // آخر IP
+  country:      { type: String, default: null },                 // "اليمن"
+  city:         { type: String, default: null },                 // "صنعاء"
+  status:       { type: String, enum: ['trusted','pending','revoked'], default: 'pending' },
+  firstSeen:    { type: Date, default: Date.now },
+  lastSeen:     { type: Date, default: Date.now },
+  approvedBy:   { type: String, enum: ['owner','admin','auto'], default: null },
+  approvedAt:   { type: Date, default: null },
+}, { timestamps: true });
+
+deviceSchema.index({ userId: 1, deviceId: 1 }, { unique: true });
+const Device = mongoose.model('Device', deviceSchema);
+
 const notificationSchema = new mongoose.Schema({
   userId: { type: String, required: true, index: true },
   type: { type: String, default: 'info' },
