@@ -359,6 +359,41 @@ function getSenderInfo(msg) { const remoteJid = msg.key.remoteJid || ''; const i
 async function resolvePhone(sock, jid, altJid) { const clean = (j) => String(j || '').split('@')[0].split(':')[0]; if (altJid && String(altJid).endsWith('@s.whatsapp.net')) return clean(altJid); if (jid && String(jid).endsWith('@s.whatsapp.net')) return clean(jid); if (jid && String(jid).endsWith('@lid')) { try { const pn = await sock?.signalRepository?.lidMapping?.getPNForLID?.(jid); if (pn) return clean(pn); } catch {} } return null; }
 function getStatusCode(err) { return err?.output?.statusCode ?? err?.data?.statusCode ?? undefined; }
 
+// ═══════════════════════════════════════════════════════════════
+// 🔐 دالة الترحيل — إذا لم يكن للمستخدم أجهزة، نثق بأول جهاز تلقائياً
+// ═══════════════════════════════════════════════════════════════
+async function migrateDeviceIfNeeded(userId, deviceId, deviceInfo, req) {
+  try {
+    // 1. هل لدى المستخدم أي جهاز مسجل مسبقاً؟
+    const deviceCount = await Device.countDocuments({ userId: String(userId) });
+    
+    // 2. إذا كان عدد الأجهزة = 0 → هذا أول جهاز (ترحيل)
+    if (deviceCount === 0) {
+      await Device.create({
+        userId: String(userId),
+        deviceId: deviceId,
+        deviceName: deviceInfo.name || 'جهاز غير معروف',
+        deviceModel: deviceInfo.model || null,
+        osVersion: deviceInfo.os || null,
+        ip: req.ip || null,
+        status: 'trusted',      // ✅ موثوق تلقائياً
+        approvedBy: 'auto',     // ✅ تم بواسطة النظام
+        approvedAt: new Date(),
+      });
+      console.log(`[MIGRATE] ✅ Auto-trusted first device for user ${userId}`);
+      return { migrated: true, status: 'trusted' };
+    }
+    
+    // 3. إذا كان لديه أجهزة → هذا جهاز جديد يحتاج موافقة
+    console.log(`[NEW DEVICE] ⏳ User ${userId} has ${deviceCount} existing device(s)`);
+    return { migrated: false, status: 'pending' };
+    
+  } catch (err) {
+    console.error(`[MIGRATE] ❌ Error for user ${userId}:`, err.message);
+    return { migrated: false, error: err.message };
+  }
+}
+
 // ============ AUTH ============
 function authMiddleware(requiredRole) {
   return async (req, res, next) => {
