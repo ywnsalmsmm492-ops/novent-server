@@ -399,13 +399,52 @@ function authMiddleware(requiredRole) {
   return async (req, res, next) => {
     const h = req.headers.authorization;
     if (!h || !h.startsWith('Bearer ')) return res.status(401).json({ message: 'غير مصرح' });
+    
     try {
       const d = jwt.verify(h.slice(7), JWT_SECRET);
+      
+      // 1. فحص الصلاحيات (للأدمن)
       if (requiredRole && d.role !== requiredRole) return res.status(403).json({ message: 'صلاحيات غير كافية' });
+      
+      // 2. للمستخدمين العاديين فقط: فحص الحساب والجهاز
       if (!requiredRole) {
-        try { const u = await User.findById(d.id, 'isSuspended suspendedReason').lean(); if (u?.isSuspended) return res.status(403).json({ message: 'الحساب موقوف', suspended: true, reason: u.suspendedReason || 'موقوف من الإدارة' }); } catch (_) {}
+        // أ) هل الحساب موقوف؟
+        try { 
+          const u = await User.findById(d.id, 'isSuspended suspendedReason').lean(); 
+          if (u?.isSuspended) return res.status(403).json({ message: 'الحساب موقوف', suspended: true, reason: u.suspendedReason || 'موقوف من الإدارة' }); 
+        } catch (_) {}
+
+        // ب) هل الجهاز مصرح؟ (نفحص فقط إذا أرسل التطبيق deviceId)
+        const deviceId = req.headers['x-device-id'];
+        if (deviceId) {
+          const device = await Device.findOne({ userId: String(d.id), deviceId });
+          
+          if (!device) {
+            // 🆕 جهاز جديد تماماً → هل نرحله؟
+            const result = await migrateDeviceIfNeeded(d.id, deviceId, {
+              name: req.headers['x-device-name'],
+              model: req.headers['x-device-model'],
+              os: req.headers['x-device-os']
+            }, req);
+            
+            if (!result.migrated) {
+              return res.status(403).json({ error: 'device_pending', message: 'جهازك في انتظار الموافقة' });
+            }
+          } else if (device.status === 'pending') {
+            return res.status(403).json({ error: 'device_pending', message: 'جهازك في انتظار الموافقة' });
+          } else if (device.status === 'revoked') {
+            return res.status(403).json({ error: 'device_revoked', message: 'تم إيقاف هذا الجهاز' });
+          }
+          
+          // ✅ تحديث آخر نشاط للجهاز (بدون انتظار)
+          if (device) {
+            Device.updateOne({ _id: device._id }, { lastSeen: new Date(), ip: req.ip }).catch(()=>{});
+          }
+        }
       }
-      req.user = d; next();
+      
+      req.user = d; 
+      next();
     } catch { res.status(401).json({ message: 'توكن غير صالح' }); }
   };
 }
