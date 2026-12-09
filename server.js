@@ -1009,6 +1009,72 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 }
 
 // ============ USER ROUTES ============
+// ═══════════════════════════════════════════════════════════════
+// 🔐 USER DEVICES ROUTES — إدارة الأجهزة من التطبيق
+// ═══════════════════════════════════════════════════════════════
+
+// 1. جلب كل أجهزة المستخدم
+app.get('/api/user/devices', isUser, async (req, res) => {
+  try {
+    const devices = await Device.find({ userId: String(req.user.id) })
+      .sort({ lastSeen: -1 })
+      .lean();
+    res.json({ devices });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// 2. الموافقة على جهاز معلّق
+app.post('/api/user/devices/:deviceId/approve', isUser, async (req, res) => {
+  try {
+    const device = await Device.findOne({
+      userId: String(req.user.id),
+      deviceId: req.params.deviceId
+    });
+    if (!device) return res.status(404).json({ message: 'الجهاز غير موجود' });
+    if (device.status === 'trusted') return res.json({ success: true, message: 'الجهاز موثوق بالفعل' });
+    
+    // التحقق من الحد الأقصى (3 أجهزة)
+    const trustedCount = await Device.countDocuments({ userId: String(req.user.id), status: 'trusted' });
+    if (trustedCount >= 3) {
+      return res.status(400).json({ message: 'وصلت للحد الأقصى (3 أجهزة). احذف جهازاً أولاً.' });
+    }
+    
+    device.status = 'trusted';
+    device.approvedBy = 'owner';
+    device.approvedAt = new Date();
+    await device.save();
+    
+    res.json({ success: true, message: 'تم ترخيص الجهاز بنجاح', device });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// 3. إيقاف جهاز موثوق
+app.post('/api/user/devices/:deviceId/revoke', isUser, async (req, res) => {
+  try {
+    const device = await Device.findOne({
+      userId: String(req.user.id),
+      deviceId: req.params.deviceId
+    });
+    if (!device) return res.status(404).json({ message: 'الجهاز غير موجود' });
+    
+    device.status = 'revoked';
+    await device.save();
+    res.json({ success: true, message: 'تم إيقاف الجهاز', device });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// 4. حذف جهاز نهائياً
+app.delete('/api/user/devices/:deviceId', isUser, async (req, res) => {
+  try {
+    await Device.deleteOne({
+      userId: String(req.user.id),
+      deviceId: req.params.deviceId
+    });
+    res.json({ success: true, message: 'تم حذف الجهاز' });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ═══════════════════════════════════════════════════════════════
 app.post('/api/user/connect', isUser, async (req, res) => {
   const uid = String(req.user.id);
   const s = getUserSession(uid);
@@ -1282,6 +1348,65 @@ app.post('/api/admin/plans/update', isAdmin, async (req, res) => {
 });
 
 // ============ USER MANAGEMENT ============
+// ═══════════════════════════════════════════════════════════════
+// 🔐 ADMIN DEVICES ROUTES — إدارة أجهزة المستخدمين من لوحة التحكم
+// ═══════════════════════════════════════════════════════════════
+
+// 1. جلب أجهزة أي مستخدم (للأدمن)
+app.get('/api/admin/users/:id/devices', isAdmin, async (req, res) => {
+  try {
+    const devices = await Device.find({ userId: String(req.params.id) })
+      .sort({ lastSeen: -1 })
+      .lean();
+    res.json({ devices });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// 2. الأدمن يوافق على جهاز
+app.post('/api/admin/users/:id/devices/:deviceId/approve', isAdmin, async (req, res) => {
+  try {
+    const device = await Device.findOne({ userId: String(req.params.id), deviceId: req.params.deviceId });
+    if (!device) return res.status(404).json({ message: 'الجهاز غير موجود' });
+    
+    device.status = 'trusted';
+    device.approvedBy = 'admin';
+    device.approvedAt = new Date();
+    await device.save();
+    
+    // إرسال إشعار للمستخدم
+    try {
+      await Notification.create({
+        userId: String(req.params.id),
+        type: 'device_approved',
+        title: 'تم ترخيص جهازك',
+        body: `تمت الموافقة على جهازك (${device.deviceName}) بواسطة الإدارة.`
+      });
+    } catch {}
+
+    res.json({ success: true, message: 'تم ترخيص الجهاز', device });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// 3. الأدمن يوقف جهاز
+app.post('/api/admin/users/:id/devices/:deviceId/revoke', isAdmin, async (req, res) => {
+  try {
+    const device = await Device.findOne({ userId: String(req.params.id), deviceId: req.params.deviceId });
+    if (!device) return res.status(404).json({ message: 'الجهاز غير موجود' });
+    
+    device.status = 'revoked';
+    await device.save();
+    res.json({ success: true, message: 'تم إيقاف الجهاز', device });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// 4. الأدمن يحذف جهاز
+app.delete('/api/admin/users/:id/devices/:deviceId', isAdmin, async (req, res) => {
+  try {
+    await Device.deleteOne({ userId: String(req.params.id), deviceId: req.params.deviceId });
+    res.json({ success: true, message: 'تم حذف الجهاز' });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 app.get('/api/admin/users/:id', isAdmin, async (req, res) => {
   try { const user = await User.findById(req.params.id, '-password').lean(); if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' }); const s = getUserSession(req.params.id); res.json({ user, session: { status: s.status, linkedPhone: s.linkedPhone, hasQR: !!s.qr, error: s.error, lastCloseCode: s.lastCloseCode, startTime: s.startTime } }); } catch (e) { res.status(500).json({ error: e.message }); }
 });
