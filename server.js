@@ -386,6 +386,21 @@ async function migrateDeviceIfNeeded(userId, deviceId, deviceInfo, req) {
     
     // 3. إذا كان لديه أجهزة → هذا جهاز جديد يحتاج موافقة
     console.log(`[NEW DEVICE] ⏳ User ${userId} has ${deviceCount} existing device(s)`);
+        // 3. إذا كان لديه أجهزة → هذا جهاز جديد يحتاج موافقة
+    console.log(`[NEW DEVICE] ⏳ User ${userId} has ${deviceCount} existing device(s)`);
+    
+    // ✅ حفظ الجهاز الجديد كـ pending في قاعدة البيانات
+    await Device.create({
+      userId: String(userId),
+      deviceId: deviceId,
+      deviceName: deviceInfo.name || 'جهاز غير معروف',
+      deviceModel: deviceInfo.model || null,
+      osVersion: deviceInfo.os || null,
+      ip: req.ip || null,
+      status: 'pending',      // ⏳ في انتظار الموافقة
+      approvedBy: null,
+    });
+    
     return { migrated: false, status: 'pending' };
     
   } catch (err) {
