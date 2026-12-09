@@ -1033,10 +1033,6 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 }
 
 // ============ USER ROUTES ============
-// ═══════════════════════════════════════════════════════════════
-// 🔐 USER DEVICES ROUTES — إدارة الأجهزة من التطبيق
-// ═══════════════════════════════════════════════════════════════
-
 // 1. جلب كل أجهزة المستخدم
 app.get('/api/user/devices', isUser, async (req, res) => {
   try {
@@ -1063,12 +1059,12 @@ app.post('/api/user/devices/:deviceId/approve', isUser, async (req, res) => {
       return res.status(400).json({ message: 'وصلت للحد الأقصى (3 أجهزة). احذف جهازاً أولاً.' });
     }
     
-       device.status = 'trusted';
+    device.status = 'trusted';
     device.approvedBy = 'owner';
     device.approvedAt = new Date();
     await device.save();
     
-    // 🔔 إرسال إشعار بالتصريح
+    // إرسال إشعار بالتصريح
     try {
       await Notification.create({
         userId: String(req.user.id),
@@ -1079,6 +1075,10 @@ app.post('/api/user/devices/:deviceId/approve', isUser, async (req, res) => {
     } catch (e) {}
 
     res.json({ success: true, message: 'تم ترخيص الجهاز بنجاح', device });
+  } catch (e) { 
+    res.status(500).json({ error: e.message }); 
+  }
+});
 
 // 3. إيقاف جهاز موثوق
 app.post('/api/user/devices/:deviceId/revoke', isUser, async (req, res) => {
