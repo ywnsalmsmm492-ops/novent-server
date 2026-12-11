@@ -1,0 +1,15 @@
+name: Keep NOVENT Server Alive
+
+on:
+  schedule:
+    # سيعمل تلقائياً كل 10 دقائق
+    - cron: '*/10 * * * *'
+  workflow_dispatch: # يسمح لك بتشغيله يدوياً للتجربة
+
+jobs:
+  ping_server:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping NOVENT Health Endpoint
+        # ✅ تم وضع رابط سيرفرك هنا
+        run: curl -s -o /dev/null -w "%{http_code}" https://novent-server.onrender.com/api/health
