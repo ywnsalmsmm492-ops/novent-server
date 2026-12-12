@@ -16,6 +16,31 @@ const path = require('path');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const crypto = require('crypto');
+const admin = require('firebase-admin');
+const serviceAccount = require('./service-account.json');
+
+// تهيئة Firebase
+if (!admin.apps.length) {
+  admin.initializeApp({
+    credential: admin.credential.cert(serviceAccount)
+  });
+}
+// ✅ دالة إرسال الإشعار للجوال
+async function sendPushNotification(userId, title, body) {
+  try {
+    const user = await User.findById(userId);
+    if (user && user.fcmToken) {
+      const message = {
+        notification: { title: title, body: body },
+        token: user.fcmToken
+      };
+      await admin.messaging().send(message);
+      console.log(`✅ Push sent to user ${userId}`);
+    }
+  } catch (error) {
+    console.error(`❌ Failed to send push to user ${userId}:`, error.message);
+  }
+}
 
 // ============ BAILEYS LOADER ============
 let baileys = null;
@@ -150,6 +175,7 @@ const userSchema = new mongoose.Schema({
   password: { type: String, required: true },
   role: { type: String, default: 'user', enum: ['user', 'admin'] },
   subscriptionEndDate: { type: Date, default: null },
+  fcmToken: { type: String, default: null }, // ✅ حفظ توكن الإشعارات
   linkedPhone: { type: String, default: null },
   isSuspended: { type: Boolean, default: false },
   suspendedReason: { type: String, default: null },
@@ -406,12 +432,15 @@ async function migrateDeviceIfNeeded(userId, deviceId, deviceInfo, req) {
       console.log(`[MIGRATE] ✅ Auto-trusted first device for user ${userId}`);
           // 🔔 إرسال إشعار بوجود جهاز جديد
     try {
-      await Notification.create({
+        await Notification.create({
         userId: String(userId),
         type: 'device_pending',
         title: 'جهاز جديد يطلب التصريح 🚨',
         body: `محاولة دخول من جهاز جديد (${deviceInfo.name || 'غير معروف'}). يرجى الدخول لإدارته.`
       });
+      
+      // ✅ هنا نضع الإشعار للجوال بعد أن ينتهي كود حفظ الإشعار في الداتا بيز
+      sendPushNotification(String(userId), 'جهاز جديد يطلب التصريح 🚨', `محاولة دخول من جهاز جديد (${deviceInfo.name || 'غير معروف'}). يرجى الدخول لإدارته.`);
     } catch (e) {}
       return { migrated: true, status: 'trusted' };
     }
@@ -1130,6 +1159,7 @@ app.post('/api/user/devices/:deviceId/approve', isUser, async (req, res) => {
         body: `تمت الموافقة على دخول الجهاز (${device.deviceName}) لحسابك.`
       });
     } catch (e) {}
+   sendPushNotification(String(req.user.id), 'تم تصريح جهاز ✅', `تمت الموافقة على دخول الجهاز (${device.deviceName}) لحسابك.`);
 
     res.json({ success: true, message: 'تم ترخيص الجهاز بنجاح', device });
   } catch (e) { 
@@ -1216,7 +1246,18 @@ app.post('/api/user/connect', isUser, async (req, res) => {
   connectUserWhatsApp(uid).catch(console.error);
   res.json({ success: true, status: 'connecting' });
 });
-
+// ✅ مسار لحفظ توكن الإشعارات القادم من التطبيق
+app.post('/api/user/save-token', isUser, async (req, res) => {
+  try {
+    const { fcmToken } = req.body;
+    if (!fcmToken) return res.status(400).json({ error: "Token is required" });
+    
+    await User.updateOne({ _id: req.user.id }, { $set: { fcmToken: fcmToken } });
+    res.json({ success: true, message: "تم حفظ التوكن بنجاح" });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
 app.get('/api/user/me', isUser, async (req, res) => {
   try { const user = await User.findById(req.user.id, '-password'); if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' }); res.json({ user }); } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -1446,6 +1487,7 @@ app.post('/api/admin/renew', isAdmin, async (req, res) => {
     try {
       await Notification.deleteMany({ userId: uid, type: 'subscription_expired' }); // ليصله إشعار جديد عند الانتهاء القادم
       await Notification.create({ userId: uid, type: 'subscription_renewed', title: 'تم تجديد اشتراك بنجاح', body: 'تاريخ انتهاء اشتراكك: ' + formatDate(base) });
+      sendPushNotification(uid, 'تم تجديد اشتراك بنجاح 🎉', 'تاريخ انتهاء اشتراكك: ' + formatDate(base));
       inApp = true;
     } catch (e) {}
 
@@ -1499,7 +1541,7 @@ app.post('/api/admin/users/:id/devices/:deviceId/approve', isAdmin, async (req, 
     device.approvedAt = new Date();
     await device.save();
     
-    // إرسال إشعار للمستخدم
+      // إرسال إشعار للمستخدم
     try {
       await Notification.create({
         userId: String(req.params.id),
@@ -1508,10 +1550,15 @@ app.post('/api/admin/users/:id/devices/:deviceId/approve', isAdmin, async (req, 
         body: `تمت الموافقة على جهازك (${device.deviceName}) بواسطة الإدارة.`
       });
     } catch {}
+    
+       // ✅ أضف هذا السطر لإرسال الإشعار للجوال
+    sendPushNotification(String(req.params.id), 'تم ترخيص جهازك ✅', `تمت الموافقة على جهازك (${device.deviceName}) بواسطة الإدارة.`);
 
     res.json({ success: true, message: 'تم ترخيص الجهاز', device });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+  } catch (e) { // ✅ هذا القوس المفقود
+    res.status(500).json({ error: e.message }); 
+  }
+}); // ✅ وهذا القوس لإغلاق المسار
 
 // 3. الأدمن يوقف جهاز
 app.post('/api/admin/users/:id/devices/:deviceId/revoke', isAdmin, async (req, res) => {
@@ -1557,6 +1604,7 @@ app.post('/api/admin/users/:id/reset-subscription', isAdmin, async (req, res) =>
     invalidateUser(uid);
     await stopSession(uid, 'تم حذف الاشتراك بواسطة الإدارة.');
     try { await Notification.create({ userId: uid, type: 'subscription_deleted', title: 'تم إلغاء اشتراكك', body: 'تم حذف الاشتراك بواسطة الإدارة. يرجى التواصل للتجديد.' }); } catch {}
+    sendPushNotification(uid, 'انتهى الاشتراك ⚠️', 'لقد انتهت صلاحية اشتراكك وتم إيقاف الجلسة. يرجى التواصل مع الإدارة للتجديد.');
     res.json({ success: true, message: 'تم حذف الاشتراك وإيقاف الجلسة' });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -1688,11 +1736,13 @@ app.post('/api/admin/broadcast', isAdmin, async (req, res) => {
     const users = await User.find(buildTargetQuery(target), '_id').lean();
     if (users.length === 0) return res.status(404).json({ message: 'لا يوجد مستخدمون مطابقون' });
     await Notification.insertMany(users.map(u => ({ userId: String(u._id), type: 'broadcast', title, body, read: false, createdAt: new Date() })));
+    users.forEach(u => sendPushNotification(String(u._id), title, body));
     res.json({ success: true, sent: users.length, message: `تم الإرسال إلى ${users.length} مستخدم` });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.floor(process.uptime()), mongo: mongoose.connection.readyState === 1 }));
+
 
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e?.message || e));
 process.on('uncaughtException', (e) => console.error('uncaughtException:', e?.message || e));
@@ -1738,6 +1788,10 @@ setInterval(async () => {
       const existing = await Notification.findOne({ userId: uid, type: 'subscription_expired' });
       if (!existing) {
         await Notification.create({ userId: uid, type: 'subscription_expired', title: 'انتهى الاشتراك', body: 'لقد انتهت صلاحية اشتراكك وتم إيقاف الجلسة. يرجى التواصل مع الإدارة للتجديد.' });
+        
+        // ✅ السطر الجديد لإرسال الإشعار للجوال
+        sendPushNotification(uid, 'انتهى الاشتراك ⚠️', 'لقد انتهت صلاحية اشتراكك وتم إيقاف الجلسة. يرجى التواصل مع الإدارة للتجديد.');
+        
         console.log(`[NOTIFY] Sent expiration notice for ${u.phone}`);
       }
     }
