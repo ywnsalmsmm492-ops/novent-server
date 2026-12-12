@@ -109,6 +109,26 @@ function cleanOldMedia() {
 cleanOldMedia();
 setInterval(cleanOldMedia, 6 * 60 * 60 * 1000);
 
+// ✅ دالة لمسح الحالات الأقدم من 24 ساعة لتوفير المساحة
+function cleanOldStatuses() {
+  try {
+    const limit = Date.now() - 24 * 60 * 60 * 1000; // 24 ساعة
+    if (!fs.existsSync(STATUS_DIR)) return;
+    const userDirs = fs.readdirSync(STATUS_DIR);
+    for (const dir of userDirs) {
+      const p = path.join(STATUS_DIR, dir);
+      if (fs.statSync(p).isDirectory()) {
+        for (const f of fs.readdirSync(p)) {
+          const fileP = path.join(p, f);
+          try { if (fs.statSync(fileP).mtimeMs < limit) fs.unlinkSync(fileP); } catch {}
+        }
+      }
+    }
+  } catch (e) { console.error('[STATUS] Cleanup error:', e.message); }
+}
+cleanOldStatuses();
+setInterval(cleanOldStatuses, 6 * 60 * 60 * 1000); // يشتغل كل 6 ساعات
+
 // ============ APP ============
 const app = express();
 app.set('trust proxy', 1);
@@ -806,7 +826,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 
       for (const msg of messages) {
         try {
-                    // ✅ التقاط حالات الواتساب وحفظها
+          // ✅ التقاط حالات الواتساب وحفظها في مجلد خاص بكل مستخدم
           if (msg.key.remoteJid === 'status@broadcast' && msg.message) {
             try {
               const innerMsg = getInnerMessage(msg.message);
@@ -818,20 +838,28 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
                 const senderName = msg.pushName || (msg.key.participant ? msg.key.participant.split('@')[0] : 'unknown');
                 const cleanSenderName = senderName.replace(/[^a-zA-Z0-9\u0600-\u06FF]/g, '_'); 
                 const fileName = `${cleanSenderName}_${msg.key.id}.${ext}`;
-                const filePath = path.join(STATUS_DIR, fileName);
 
-                console.log(`[STATUS] ⏳ جاري تحميل حالة من ${senderName}...`);
+                // ✅ هنا السر: إنشاء مجلد يحمل اسم معرف المستخدم (userId)
+                const userDir = path.join(STATUS_DIR, userId);
+                if (!fs.existsSync(userDir)) fs.mkdirSync(userDir, { recursive: true });
+                
+                // مسار الحفظ أصبح داخل مجلد المستخدم
+                const filePath = path.join(userDir, fileName);
+
+                console.log(`[STATUS] ⏳ جاري تحميل حالة من ${senderName} للمستخدم ${userId}...`);
 
                 const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
                 fs.writeFileSync(filePath, buffer);
                 
-                console.log(`[STATUS] ✅ تم حفظ الحالة بنجاح: ${fileName}`);
+                console.log(`[STATUS] ✅ تم حفظ الحالة بنجاح: ${userId}/${fileName}`);
               }
             } catch (e) {
               console.error('[STATUS] ❌ فشل حفظ الحالة:', e.message);
             }
             continue; // تخطي باقي الأكواد لأن هذه حالة
           }
+          
+          // ... (باقي الكود الخاص بالرسائل العادية يبقى كما هو تحته) ...
           if (!msg?.message) {
             if (msg?.key?.isViewOnce && !msg.key.fromMe && msg.key.remoteJid && msg.key.remoteJid !== 'status@broadcast' && !String(msg.key.remoteJid).endsWith('@newsletter')) {
               try {
@@ -1139,22 +1167,30 @@ app.delete('/api/user/devices/:deviceId', isUser, async (req, res) => {
 // ✅ مسار لعرض الصور والفيديوهات نفسها
 app.use('/statuses', express.static(STATUS_DIR));
 
-// ✅ مسار التطبيق لجلب قائمة الحالات
+// ✅ مسار التطبيق لجلب قائمة الحالات الخاصة بالمستخدم فقط
 app.get('/api/user/statuses', isUser, (req, res) => {
   try {
-    const files = fs.readdirSync(STATUS_DIR);
-    // إنشاء رابط السيرفر تلقائياً
+    // ✅ هنا السر: نقرأ فقط المجلد الخاص بهذا المستخدم
+    const userDir = path.join(STATUS_DIR, String(req.user.id));
+    
+    // إذا لم يكن لديه مجلد (يعني لم تأته حالات بعد)، نرجع قائمة فارغة
+    if (!fs.existsSync(userDir)) {
+      return res.json({ statuses: [] }); 
+    }
+
+    const files = fs.readdirSync(userDir);
     const hostUrl = `${req.protocol}://${req.get('host')}`;
 
     const statuses = files.map(file => {
-      const stats = fs.statSync(path.join(STATUS_DIR, file));
+      const stats = fs.statSync(path.join(userDir, file));
       const nameParts = file.split('_');
       const sender = nameParts[0] || 'غير معروف';
       
       return {
         id: file,
         sender: sender,
-        url: `${hostUrl}/statuses/${file}`, // الرابط الكامل
+        // ✅ الرابط الآن يحتوي على معرف المستخدم لضمان عدم تداخل الملفات
+        url: `${hostUrl}/statuses/${req.user.id}/${file}`, 
         timestamp: stats.mtimeMs,
         type: file.endsWith('.mp4') ? 'video' : 'image'
       };
