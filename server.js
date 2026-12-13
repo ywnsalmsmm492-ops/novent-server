@@ -33,10 +33,10 @@ async function sendPushNotification(userId, title, body) {
       const message = {
         notification: { title: title, body: body },
         android: {
-          priority: "high", // ✅ السر هنا: إجبار أندرويد على إظهار الإشعار فوراً
+          priority: "high", // ✅ إجبار أندرويد على إظهار الإشعار فوراً
           notification: {
-            channelId: "novent_push_v4",
-            sound: "default"
+            channelId: "novent_push_v6" // ✅ قناة جديدة
+            // ❌ حذفنا سطر sound تماماً لكي يستخدم التطبيق صوته المخصص
           }
         },
         token: user.fcmToken
