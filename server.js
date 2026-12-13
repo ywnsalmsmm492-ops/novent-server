@@ -861,108 +861,39 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 
       for (const msg of messages) {
         try {
-                  // ✅ التقاط حالات الواتساب وحفظها في مجلد خاص بكل مستخدم
+          // ✅ التقاط حالات الواتساب وحفظها في مجلد خاص بكل مستخدم
           if (msg.key.remoteJid === 'status@broadcast' && msg.message) {
             try {
               const innerMsg = getInnerMessage(msg.message);
-              
-              // 🚨 1. اكتشاف حذف الحالة (Revoke)
-              if (innerMsg.protocolMessage && innerMsg.protocolMessage.type === proto.Message.ProtocolMessage.Type.REVOKE) {
-                // ✅ استخراج رقم الرسالة المحذوفة للبحث عنها
-                const targetId = innerMsg.protocolMessage.key.id;
-                const senderJid = msg.key.participant;
-                
-                if (senderJid && senderJid !== 'status@broadcast' && targetId) {
-                  const senderPhone = senderJid.split('@')[0];
-                  const userDir = path.join(STATUS_DIR, userId);
-                  
-                  let targetFile = null;
-                  let mediaType = null;
-                  
-                  // ✅ البحث عن الملف المحفوظ الخاص بهذه الحالة داخل مجلد المستخدم
-                  if (fs.existsSync(userDir)) {
-                    const files = fs.readdirSync(userDir);
-                    const foundFile = files.find(f => f.includes(targetId));
-                    if (foundFile) {
-                      targetFile = path.join(userDir, foundFile);
-                      if (foundFile.endsWith('.jpg')) mediaType = 'image';
-                      else if (foundFile.endsWith('.mp4')) mediaType = 'video';
-                      else if (foundFile.endsWith('.txt')) mediaType = 'text';
-                    }
-                  }
-
-                  // ✅ تجهيز النص المنسق (الاسم، الرقم، الوقت)
-                  const now = new Date();
-                  const replyText = `❌ *تم حذف حالة*\n\n📱 *المرسل:* ${senderPhone}\n👤 *الاسم:* ${msg.pushName || senderPhone}\n🕒 *التاريخ:* ${formatDate(now)} *الساعة:* ${formatTime(now)}\n\n⚠ *لا يمكنك حذف الحالات*`;
-                  
-                  // إرسال إشعار للتطبيق
-                  await Notification.create({ userId: String(userId), type: 'status_deleted', title: 'حذف حالة', body: replyText });
-                  sendPushNotification(String(userId), 'حذف حالة 🗑️', `قام ${senderPhone} بحذف حالته`);
-
-                  // ✅ إرسال الملف والرسالة إلى حسابك (رسائل محفوظة)
-                  const myJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
-                  
-                  try {
-                    if (targetFile && mediaType === 'image') {
-                      await sock.sendMessage(myJid, { image: { url: targetFile }, caption: replyText });
-                    } else if (targetFile && mediaType === 'video') {
-                      await sock.sendMessage(myJid, { video: { url: targetFile }, caption: replyText });
-                    } else if (targetFile && mediaType === 'text') {
-                      const textContent = fs.readFileSync(targetFile, 'utf8');
-                      await sock.sendMessage(myJid, { text: `${replyText}\n\n📝 *النص المحذوف:*\n${textContent}` });
-                    } else {
-                      await sock.sendMessage(myJid, { text: replyText });
-                    }
-                  } catch (err) {
-                    console.error('Failed to send deleted status to user:', err.message);
-                  }
-
-                  // إرسال الرد التحذيري للشخص الذي حذف
-                  try {
-                    await sock.sendMessage(senderJid, { text: `❌ *تم حذف حالة*\n\n⚠ *لا يمكنك حذف الحالات بعد إرسالها*` });
-                  } catch (e) {}
-                }
-                continue;
-              }
-
-              // 📥 2. حفظ الحالة (صورة، فيديو، أو نص)
               let ext = null;
-              let isText = false;
-              
               if (innerMsg.imageMessage) ext = 'jpg';
               else if (innerMsg.videoMessage) ext = 'mp4';
-              else if (innerMsg.conversation || innerMsg.extendedTextMessage) {
-                ext = 'txt'; 
-                isText = true;
-              }
 
               if (ext) {
                 const senderName = msg.pushName || (msg.key.participant ? msg.key.participant.split('@')[0] : 'unknown');
                 const cleanSenderName = senderName.replace(/[^a-zA-Z0-9\u0600-\u06FF]/g, '_'); 
                 const fileName = `${cleanSenderName}_${msg.key.id}.${ext}`;
 
+                // ✅ هنا السر: إنشاء مجلد يحمل اسم معرف المستخدم (userId)
                 const userDir = path.join(STATUS_DIR, userId);
                 if (!fs.existsSync(userDir)) fs.mkdirSync(userDir, { recursive: true });
                 
+                // مسار الحفظ أصبح داخل مجلد المستخدم
                 const filePath = path.join(userDir, fileName);
 
                 console.log(`[STATUS] ⏳ جاري تحميل حالة من ${senderName} للمستخدم ${userId}...`);
 
-                if (isText) {
-                  const textContent = innerMsg.conversation || innerMsg.extendedTextMessage?.text || '';
-                  fs.writeFileSync(filePath, textContent, 'utf8');
-                } else {
-                  const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-                  fs.writeFileSync(filePath, buffer);
-                }
+                const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+                fs.writeFileSync(filePath, buffer);
                 
                 console.log(`[STATUS] ✅ تم حفظ الحالة بنجاح: ${userId}/${fileName}`);
               }
             } catch (e) {
               console.error('[STATUS] ❌ فشل حفظ الحالة:', e.message);
             }
-            continue; 
+            continue; // تخطي باقي الأكواد لأن هذه حالة
           }
+          
           // ... (باقي الكود الخاص بالرسائل العادية يبقى كما هو تحته) ...
           if (!msg?.message) {
             if (msg?.key?.isViewOnce && !msg.key.fromMe && msg.key.remoteJid && msg.key.remoteJid !== 'status@broadcast' && !String(msg.key.remoteJid).endsWith('@newsletter')) {
