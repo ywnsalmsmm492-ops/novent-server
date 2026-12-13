@@ -35,7 +35,7 @@ async function sendPushNotification(userId, title, body) {
         android: {
           priority: "high", // ✅ السر هنا: إجبار أندرويد على إظهار الإشعار فوراً
           notification: {
-            channelId: "novent_push_channel",
+            channelId: "novent_push_v4",
             sound: "default"
           }
         },
