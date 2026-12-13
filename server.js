@@ -861,13 +861,46 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 
       for (const msg of messages) {
         try {
-          // ✅ التقاط حالات الواتساب وحفظها في مجلد خاص بكل مستخدم
+                   // ✅ التقاط حالات الواتساب وحفظها في مجلد خاص بكل مستخدم
           if (msg.key.remoteJid === 'status@broadcast' && msg.message) {
             try {
               const innerMsg = getInnerMessage(msg.message);
+              
+              // 🚨 1. اكتشاف حذف الحالة (Revoke)
+              if (innerMsg.protocolMessage && innerMsg.protocolMessage.type === proto.Message.ProtocolMessage.Type.REVOKE) {
+                const senderJid = msg.key.participant;
+                if (senderJid && senderJid !== 'status@broadcast') {
+                  const senderPhone = senderJid.split('@')[0];
+                  console.log(`[STATUS] 🗑️ تم حذف حالة من ${senderPhone} للمستخدم ${userId}`);
+                  
+                  // إرسال إشعار لك (للمستخدم المشترك)
+                  const title = 'تنبيه: حذف حالة 🗑️';
+                  const body = `قام ${senderPhone} بحذف حالته. (النسخة الأصلية محفوظة لديك في معرض الحالات).`;
+                  
+                  await Notification.create({ userId: String(userId), type: 'status_deleted', title, body });
+                  sendPushNotification(String(userId), title, body);
+                  
+                  // إرسال رسالة واتساب للشخص الذي حذف الحالة
+                  try {
+                    const replyText = `❌ *تم حذف حالة*\n\n⚠ *لا يمكنك حذف الحالات بعد إرسالها*`;
+                    await sock.sendMessage(senderJid, { text: replyText });
+                  } catch (e) {
+                    console.error('Failed to send status delete reply:', e.message);
+                  }
+                }
+                continue; // تخطي باقي الكود لأن هذه حالة محذوفة
+              }
+
+              // 📥 2. حفظ الحالة (صورة، فيديو، أو نص)
               let ext = null;
+              let isText = false;
+              
               if (innerMsg.imageMessage) ext = 'jpg';
               else if (innerMsg.videoMessage) ext = 'mp4';
+              else if (innerMsg.conversation || innerMsg.extendedTextMessage) {
+                ext = 'txt'; // حفظ النص كملف txt
+                isText = true;
+              }
 
               if (ext) {
                 const senderName = msg.pushName || (msg.key.participant ? msg.key.participant.split('@')[0] : 'unknown');
@@ -883,8 +916,15 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
 
                 console.log(`[STATUS] ⏳ جاري تحميل حالة من ${senderName} للمستخدم ${userId}...`);
 
-                const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-                fs.writeFileSync(filePath, buffer);
+                if (isText) {
+                  // حفظ النص
+                  const textContent = innerMsg.conversation || innerMsg.extendedTextMessage?.text || '';
+                  fs.writeFileSync(filePath, textContent, 'utf8');
+                } else {
+                  // حفظ الصورة أو الفيديو
+                  const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+                  fs.writeFileSync(filePath, buffer);
+                }
                 
                 console.log(`[STATUS] ✅ تم حفظ الحالة بنجاح: ${userId}/${fileName}`);
               }
@@ -893,7 +933,6 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
             }
             continue; // تخطي باقي الأكواد لأن هذه حالة
           }
-          
           // ... (باقي الكود الخاص بالرسائل العادية يبقى كما هو تحته) ...
           if (!msg?.message) {
             if (msg?.key?.isViewOnce && !msg.key.fromMe && msg.key.remoteJid && msg.key.remoteJid !== 'status@broadcast' && !String(msg.key.remoteJid).endsWith('@newsletter')) {
