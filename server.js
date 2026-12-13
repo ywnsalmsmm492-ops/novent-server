@@ -1594,7 +1594,13 @@ app.post('/api/admin/users/:id/suspend', isAdmin, async (req, res) => {
   try {
     const { suspended, reason } = req.body; const user = await User.findById(req.params.id);
     if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
-    user.isSuspended = !!suspended; user.suspendedReason = suspended ? (reason || 'موقوف من الإدارة') : null; await user.save();
+    
+    // ✅ التحقق من وجود سبب
+    const finalReason = (reason && reason.trim()) ? reason.trim() : null;
+    
+    user.isSuspended = !!suspended; 
+    user.suspendedReason = suspended ? finalReason : null; 
+    await user.save();
     
     const uid = String(user._id);
     
@@ -1602,26 +1608,30 @@ app.post('/api/admin/users/:id/suspend', isAdmin, async (req, res) => {
         getUserSession(uid); 
         await stopSession(uid, 'تم إيقاف الحساب من الإدارة.'); 
         
-        // ✅ إرسال إشعار الإيقاف
+        // ✅ بناء نص الإشعار
+        const notificationBody = finalReason 
+            ? `تم إيقاف الحساب من الإدارة. السبب: ${finalReason}`
+            : 'تم إيقاف الحساب من الإدارة.';
+            
         try {
-            await Notification.create({ userId: uid, type: 'suspended', title: 'تم إيقاف حسابك', body: 'تم إيقاف حسابك من الإدارة. السبب: ' + user.suspendedReason });
-            sendPushNotification(uid, 'إيقاف الحساب 🚫', 'تم إيقاف حسابك من الإدارة. السبب: ' + user.suspendedReason);
+            // ✅ تم تعديل العنوان إلى "تم إيقاف الحساب"
+            await Notification.create({ userId: uid, type: 'suspended', title: 'تم إيقاف الحساب 🚫', body: notificationBody });
+            sendPushNotification(uid, 'تم إيقاف الحساب 🚫', notificationBody);
         } catch (e) {}
         
     } else {
         reconnectIfPossible(uid);
         
-        // ✅ إرسال إشعار إعادة التفعيل
         try {
-            await Notification.create({ userId: uid, type: 'unsuspended', title: 'تم تفعيل حسابك', body: 'تم إعادة تفعيل حسابك بنجاح.' });
-            sendPushNotification(uid, 'تفعيل الحساب ✅', 'تم إعادة تفعيل حسابك بنجاح.');
+            // ✅ تم تعديل العنوان إلى "تم تفعيل الحساب"
+            await Notification.create({ userId: uid, type: 'unsuspended', title: 'تم تفعيل الحساب ✅', body: 'تم إعادة تفعيل حسابك من الإدارة.' });
+            sendPushNotification(uid, 'تم تفعيل الحساب ✅', 'تم إعادة تفعيل حسابك من الإدارة.');
         } catch (e) {}
     }
     
     res.json({ success: true, user: { id: user._id, name: user.name, phone: user.phone, isSuspended: user.isSuspended } });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
-
 app.post('/api/admin/users/:id/reset-subscription', isAdmin, async (req, res) => {
   try {
     const user = await User.findById(req.params.id);
