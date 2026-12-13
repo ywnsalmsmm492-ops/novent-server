@@ -1595,8 +1595,29 @@ app.post('/api/admin/users/:id/suspend', isAdmin, async (req, res) => {
     const { suspended, reason } = req.body; const user = await User.findById(req.params.id);
     if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
     user.isSuspended = !!suspended; user.suspendedReason = suspended ? (reason || 'موقوف من الإدارة') : null; await user.save();
-    if (suspended) { getUserSession(String(user._id)); await stopSession(user._id, 'تم إيقاف الحساب من الإدارة.'); }
-    else reconnectIfPossible(String(user._id));
+    
+    const uid = String(user._id);
+    
+    if (suspended) { 
+        getUserSession(uid); 
+        await stopSession(uid, 'تم إيقاف الحساب من الإدارة.'); 
+        
+        // ✅ إرسال إشعار الإيقاف
+        try {
+            await Notification.create({ userId: uid, type: 'suspended', title: 'تم إيقاف حسابك', body: 'تم إيقاف حسابك من الإدارة. السبب: ' + user.suspendedReason });
+            sendPushNotification(uid, 'إيقاف الحساب 🚫', 'تم إيقاف حسابك من الإدارة. السبب: ' + user.suspendedReason);
+        } catch (e) {}
+        
+    } else {
+        reconnectIfPossible(uid);
+        
+        // ✅ إرسال إشعار إعادة التفعيل
+        try {
+            await Notification.create({ userId: uid, type: 'unsuspended', title: 'تم تفعيل حسابك', body: 'تم إعادة تفعيل حسابك بنجاح.' });
+            sendPushNotification(uid, 'تفعيل الحساب ✅', 'تم إعادة تفعيل حسابك بنجاح.');
+        } catch (e) {}
+    }
+    
     res.json({ success: true, user: { id: user._id, name: user.name, phone: user.phone, isSuspended: user.isSuspended } });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
