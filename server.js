@@ -32,6 +32,13 @@ async function sendPushNotification(userId, title, body) {
     if (user && user.fcmToken) {
       const message = {
         notification: { title: title, body: body },
+        android: {
+          priority: "high", // ✅ السر هنا: إجبار أندرويد على إظهار الإشعار فوراً
+          notification: {
+            channelId: "novent_push_channel",
+            sound: "default"
+          }
+        },
         token: user.fcmToken
       };
       await admin.messaging().send(message);
@@ -41,7 +48,6 @@ async function sendPushNotification(userId, title, body) {
     console.error(`❌ Failed to send push to user ${userId}:`, error.message);
   }
 }
-
 // ============ BAILEYS LOADER ============
 let baileys = null;
 let proto = null;
