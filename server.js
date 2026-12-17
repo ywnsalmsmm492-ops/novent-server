@@ -1510,6 +1510,80 @@ app.post('/api/admin/login', loginLimiter, async (req, res) => {
     res.status(500).json({ message: 'خطأ', error: e.message });
   }
 });
+// ═══════════════════════════════════════════════════════════════
+// 👥 STAFF CRUD — إدارة الموظفين (admin فقط حالياً)
+// ═══════════════════════════════════════════════════════════════
+
+app.get('/api/admin/staff', isAdmin, async (req, res) => {
+  try {
+    const list = await Staff.find({}, '-password').sort({ createdAt: -1 }).lean();
+    res.json({ staff: list });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/admin/staff', isAdmin, async (req, res) => {
+  try {
+    const { username, password, name, permissions } = req.body || {};
+    if (!username || !password || String(password).length < 6) {
+      return res.status(400).json({ message: 'اسم المستخدم وكلمة المرور (6+ أحرف) مطلوبة' });
+    }
+    const uname = String(username).trim().toLowerCase();
+    if (!/^[a-z0-9_]{3,32}$/.test(uname)) {
+      return res.status(400).json({ message: 'اسم المستخدم: أحرف إنجليزية/أرقام/_ فقط (3-32)' });
+    }
+    if (uname === ADMIN_USER.toLowerCase()) {
+      return res.status(400).json({ message: 'هذا الاسم محجوز للمدير العام' });
+    }
+    if (await Staff.findOne({ username: uname })) {
+      return res.status(400).json({ message: 'اسم المستخدم مستخدم بالفعل' });
+    }
+    const validPerms = (Array.isArray(permissions) ? permissions : []).filter(Boolean);
+    const hashed = await bcrypt.hash(String(password), 10);
+    const staff = await Staff.create({
+      username: uname,
+      password: hashed,
+      name: name || uname,
+      permissions: validPerms,
+    });
+    const out = staff.toObject(); delete out.password;
+    res.status(201).json({ success: true, staff: out });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/admin/staff/:id', isAdmin, async (req, res) => {
+  try {
+    const { name, permissions, isActive } = req.body || {};
+    const update = {};
+    if (typeof name === 'string') update.name = name;
+    if (typeof isActive === 'boolean') update.isActive = isActive;
+    if (Array.isArray(permissions)) update.permissions = permissions.filter(Boolean);
+    const staff = await Staff.findByIdAndUpdate(req.params.id, { $set: update }, { new: true, select: '-password' });
+    if (!staff) return res.status(404).json({ message: 'الموظف غير موجود' });
+    res.json({ success: true, staff });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.delete('/api/admin/staff/:id', isAdmin, async (req, res) => {
+  try {
+    const r = await Staff.deleteOne({ _id: req.params.id });
+    if (r.deletedCount === 0) return res.status(404).json({ message: 'الموظف غير موجود' });
+    res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/admin/staff/:id/reset-password', isAdmin, async (req, res) => {
+  try {
+    const { newPassword } = req.body || {};
+    if (!newPassword || String(newPassword).length < 6) {
+      return res.status(400).json({ message: 'كلمة المرور 6 أحرف على الأقل' });
+    }
+    const staff = await Staff.findById(req.params.id);
+    if (!staff) return res.status(404).json({ message: 'الموظف غير موجود' });
+    staff.password = await bcrypt.hash(String(newPassword), 10);
+    await staff.save();
+    res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
 app.post('/api/admin/renew', isAdmin, async (req, res) => {
   try {
     const { phone, days } = req.body; const n = parseInt(days, 10);
