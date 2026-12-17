@@ -421,8 +421,10 @@ async function migrateDeviceIfNeeded(userId, deviceId, deviceInfo, req) {
   try {
     // 1. هل لدى المستخدم أي جهاز مسجل مسبقاً؟
     const deviceCount = await Device.countDocuments({ userId: String(userId) });
-    
+
+    // ═══════════════════════════════════════════════════════════════
     // 2. إذا كان عدد الأجهزة = 0 → هذا أول جهاز (ترحيل)
+    // ═══════════════════════════════════════════════════════════════
     if (deviceCount === 0) {
       await Device.create({
         userId: String(userId),
@@ -436,26 +438,30 @@ async function migrateDeviceIfNeeded(userId, deviceId, deviceInfo, req) {
         approvedAt: new Date(),
       });
       console.log(`[MIGRATE] ✅ Auto-trusted first device for user ${userId}`);
-          // 🔔 إرسال إشعار بوجود جهاز جديد
-    try {
+
+      // ✅ إشعار صحيح — الجهاز أصبح موثوقاً تلقائياً (وليس pending!)
+      try {
         await Notification.create({
-        userId: String(userId),
-        type: 'device_pending',
-        title: 'جهاز جديد يطلب التصريح 🚨',
-        body: `محاولة دخول من جهاز جديد (${deviceInfo.name || 'غير معروف'}). يرجى الدخول لإدارته.`
-      });
-      
-      // ✅ هنا نضع الإشعار للجوال بعد أن ينتهي كود حفظ الإشعار في الداتا بيز
-      sendPushNotification(String(userId), 'جهاز جديد يطلب التصريح 🚨', `محاولة دخول من جهاز جديد (${deviceInfo.name || 'غير معروف'}). يرجى الدخول لإدارته.`);
-    } catch (e) {}
+          userId: String(userId),
+          type: 'device_approved',
+          title: 'تم تصريح جهاز جديد ✅',
+          body: `تم تصريح جهاز جديد (${deviceInfo.name || 'غير معروف'}) تلقائياً لحسابك.`
+        });
+        sendPushNotification(
+          String(userId),
+          'تم تصريح جهاز جديد ✅',
+          `تم تصريح جهاز جديد (${deviceInfo.name || 'غير معروف'}) تلقائياً لحسابك.`
+        );
+      } catch (e) {}
+
       return { migrated: true, status: 'trusted' };
     }
-    
+
+    // ═══════════════════════════════════════════════════════════════
     // 3. إذا كان لديه أجهزة → هذا جهاز جديد يحتاج موافقة
+    // ═══════════════════════════════════════════════════════════════
     console.log(`[NEW DEVICE] ⏳ User ${userId} has ${deviceCount} existing device(s)`);
-        // 3. إذا كان لديه أجهزة → هذا جهاز جديد يحتاج موافقة
-    console.log(`[NEW DEVICE] ⏳ User ${userId} has ${deviceCount} existing device(s)`);
-    
+
     // ✅ حفظ الجهاز الجديد كـ pending في قاعدة البيانات
     await Device.create({
       userId: String(userId),
@@ -467,9 +473,24 @@ async function migrateDeviceIfNeeded(userId, deviceId, deviceInfo, req) {
       status: 'pending',      // ⏳ في انتظار الموافقة
       approvedBy: null,
     });
-    
+
+    // ✅ إشعار الجهاز الجديد المعلّق (كان ناقصاً في النسخة القديمة!)
+    try {
+      await Notification.create({
+        userId: String(userId),
+        type: 'device_pending',
+        title: 'جهاز جديد يطلب التصريح 🚨',
+        body: `محاولة دخول من جهاز جديد (${deviceInfo.name || 'غير معروف'}). افتح التطبيق من جهازك الموثوق للموافقة.`
+      });
+      sendPushNotification(
+        String(userId),
+        'جهاز جديد يطلب التصريح 🚨',
+        `محاولة دخول من جهاز جديد (${deviceInfo.name || 'غير معروف'}). افتح التطبيق للموافقة.`
+      );
+    } catch (e) {}
+
     return { migrated: false, status: 'pending' };
-    
+
   } catch (err) {
     console.error(`[MIGRATE] ❌ Error for user ${userId}:`, err.message);
     return { migrated: false, error: err.message };
