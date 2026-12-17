@@ -189,17 +189,6 @@ const userSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now },
 });
 const User = mongoose.model('User', userSchema);
-// 👥 Staff Model — الموظفون
-const staffSchema = new mongoose.Schema({
-  username:    { type: String, required: true, unique: true, lowercase: true, trim: true },
-  password:    { type: String, required: true },
-  name:        { type: String, default: '' },
-  permissions: [{ type: String }],
-  isActive:    { type: Boolean, default: true },
-  lastLoginAt: { type: Date, default: null },
-  createdAt:   { type: Date, default: Date.now },
-});
-const Staff = mongoose.model('Staff', staffSchema);
 
 // ═══════════════════════════════════════════════════════════════
 // 🔐 DEVICES MODEL — حفظ الأجهزة المصرح بها
@@ -1483,107 +1472,33 @@ const QR_HTML = `<!DOCTYPE html>
 app.get('/qr', (req, res) => res.type('html').send(QR_HTML));
 
 // ============ ADMIN ROUTES ============
-app.post('/api/admin/login', loginLimiter, async (req, res) => {
-  try {
-    const { username, password } = req.body || {};
-    if (!username || !password) return res.status(400).json({ message: 'بيانات ناقصة' });
-
-    // 1) مدير عام
-    if (username === ADMIN_USER && password === ADMIN_PASS) {
-      const token = jwt.sign({ id: 'admin', role: 'admin', username: ADMIN_USER }, JWT_SECRET, { expiresIn: '7d' });
-      return res.json({ success: true, token, user: { username: ADMIN_USER, name: 'المدير العام', role: 'admin' } });
-    }
-
-    // 2) موظف
-    const uname = String(username).trim().toLowerCase();
-    const staff = await Staff.findOne({ username: uname });
-    if (!staff || !(await bcrypt.compare(String(password), staff.password))) {
-      return res.status(401).json({ message: 'بيانات الدخول غير صحيحة' });
-    }
-    if (!staff.isActive) return res.status(403).json({ message: 'الحساب موقوف' });
-
-    Staff.updateOne({ _id: staff._id }, { lastLoginAt: new Date() }).catch(() => {});
-
-    const token = jwt.sign({ id: String(staff._id), role: 'staff', username: staff.username }, JWT_SECRET, { expiresIn: '7d' });
-    res.json({ success: true, token, user: { id: String(staff._id), username: staff.username, name: staff.name || staff.username, role: 'staff' } });
-  } catch (e) {
-    res.status(500).json({ message: 'خطأ', error: e.message });
+app.post('/api/admin/login', loginLimiter, (req, res) => {
+  const { username, password } = req.body || {};
+  if (username === ADMIN_USER && password === ADMIN_PASS) {
+    const token = jwt.sign({ role: 'admin', username }, JWT_SECRET, { expiresIn: '7d' });
+    return res.json({ success: true, token });
   }
-});
-// ═══════════════════════════════════════════════════════════════
-// 👥 STAFF CRUD — إدارة الموظفين (admin فقط حالياً)
-// ═══════════════════════════════════════════════════════════════
-
-app.get('/api/admin/staff', isAdmin, async (req, res) => {
-  try {
-    const list = await Staff.find({}, '-password').sort({ createdAt: -1 }).lean();
-    res.json({ staff: list });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  return res.status(401).json({ message: 'بيانات الدخول غير صحيحة' });
 });
 
-app.post('/api/admin/staff', isAdmin, async (req, res) => {
+app.get('/api/admin/stats', isAdmin, async (req, res) => {
   try {
-    const { username, password, name, permissions } = req.body || {};
-    if (!username || !password || String(password).length < 6) {
-      return res.status(400).json({ message: 'اسم المستخدم وكلمة المرور (6+ أحرف) مطلوبة' });
-    }
-    const uname = String(username).trim().toLowerCase();
-    if (!/^[a-z0-9_]{3,32}$/.test(uname)) {
-      return res.status(400).json({ message: 'اسم المستخدم: أحرف إنجليزية/أرقام/_ فقط (3-32)' });
-    }
-    if (uname === ADMIN_USER.toLowerCase()) {
-      return res.status(400).json({ message: 'هذا الاسم محجوز للمدير العام' });
-    }
-    if (await Staff.findOne({ username: uname })) {
-      return res.status(400).json({ message: 'اسم المستخدم مستخدم بالفعل' });
-    }
-    const validPerms = (Array.isArray(permissions) ? permissions : []).filter(Boolean);
-    const hashed = await bcrypt.hash(String(password), 10);
-    const staff = await Staff.create({
-      username: uname,
-      password: hashed,
-      name: name || uname,
-      permissions: validPerms,
-    });
-    const out = staff.toObject(); delete out.password;
-    res.status(201).json({ success: true, staff: out });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const now = new Date(); const soon = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+    const [totalUsers, activeUsers, expired, soonCount] = await Promise.all([ User.countDocuments({ role: 'user' }), User.countDocuments({ role: 'user', subscriptionEndDate: { $gt: now } }), User.countDocuments({ role: 'user', $or: [{ subscriptionEndDate: null }, { subscriptionEndDate: { $lte: now } }] }), User.countDocuments({ role: 'user', subscriptionEndDate: { $gt: now, $lte: soon } }) ]);
+    res.json({ totalUsers, activeUsers, expired, soon: soonCount });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.put('/api/admin/staff/:id', isAdmin, async (req, res) => {
+app.get('/api/admin/users', isAdmin, async (req, res) => { try { const users = await User.find({ role: 'user' }, '-password').sort({ createdAt: -1 }).lean(); res.json(users); } catch (err) { res.status(500).json({ error: err.message }); } });
+
+app.get('/api/admin/analytics/growth', isAdmin, async (req, res) => {
   try {
-    const { name, permissions, isActive } = req.body || {};
-    const update = {};
-    if (typeof name === 'string') update.name = name;
-    if (typeof isActive === 'boolean') update.isActive = isActive;
-    if (Array.isArray(permissions)) update.permissions = permissions.filter(Boolean);
-    const staff = await Staff.findByIdAndUpdate(req.params.id, { $set: update }, { new: true, select: '-password' });
-    if (!staff) return res.status(404).json({ message: 'الموظف غير موجود' });
-    res.json({ success: true, staff });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const days = 7; const dateLimit = new Date(); dateLimit.setDate(dateLimit.getDate() - days);
+    const growth = await User.aggregate([ { $match: { role: 'user', createdAt: { $gte: dateLimit } } }, { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: TZ } }, count: { $sum: 1 } } }, { $sort: { _id: 1 } } ]);
+    res.json(growth);
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.delete('/api/admin/staff/:id', isAdmin, async (req, res) => {
-  try {
-    const r = await Staff.deleteOne({ _id: req.params.id });
-    if (r.deletedCount === 0) return res.status(404).json({ message: 'الموظف غير موجود' });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.post('/api/admin/staff/:id/reset-password', isAdmin, async (req, res) => {
-  try {
-    const { newPassword } = req.body || {};
-    if (!newPassword || String(newPassword).length < 6) {
-      return res.status(400).json({ message: 'كلمة المرور 6 أحرف على الأقل' });
-    }
-    const staff = await Staff.findById(req.params.id);
-    if (!staff) return res.status(404).json({ message: 'الموظف غير موجود' });
-    staff.password = await bcrypt.hash(String(newPassword), 10);
-    await staff.save();
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
 app.post('/api/admin/renew', isAdmin, async (req, res) => {
   try {
     const { phone, days } = req.body; const n = parseInt(days, 10);
