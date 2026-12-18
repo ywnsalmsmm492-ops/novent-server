@@ -189,6 +189,17 @@ const userSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now },
 });
 const User = mongoose.model('User', userSchema);
+// 👥 Staff Model — الموظفون
+const staffSchema = new mongoose.Schema({
+  username:    { type: String, required: true, unique: true, lowercase: true, trim: true },
+  password:    { type: String, required: true },
+  name:        { type: String, default: '' },
+  permissions: [{ type: String }],
+  isActive:    { type: Boolean, default: true },
+  lastLoginAt: { type: Date, default: null },
+  createdAt:   { type: Date, default: Date.now },
+});
+const Staff = mongoose.model('Staff', staffSchema);
 
 // ═══════════════════════════════════════════════════════════════
 // 🔐 DEVICES MODEL — حفظ الأجهزة المصرح بها
@@ -520,7 +531,7 @@ function authMiddleware(requiredRole) {
         // ب) هل الجهاز مصرح؟ (نفحص فقط إذا أرسل التطبيق deviceId)
         const deviceId = req.headers['x-device-id'];
         if (deviceId) {
-          const device = await Device.findOne({ userId: String(d.id), deviceId });
+          let device = await Device.findOne({ userId: String(d.id), deviceId });
           
           if (!device) {
             // 🆕 جهاز جديد تماماً → هل نرحله؟
@@ -533,6 +544,12 @@ function authMiddleware(requiredRole) {
             if (!result.migrated) {
               return res.status(403).json({ error: 'device_pending', message: 'جهازك في انتظار الموافقة' });
             }
+            if (!result.migrated) {
+  return res.status(403).json({ error: 'device_pending', message: 'جهازك في انتظار الموافقة' });
+}
+
+device = await Device.findOne({ userId: String(d.id), deviceId });
+} else if (device.status === 'pending') {
           } else if (device.status === 'pending') {
             return res.status(403).json({ error: 'device_pending', message: 'جهازك في انتظار الموافقة' });
           } else if (device.status === 'revoked') {
@@ -553,6 +570,35 @@ function authMiddleware(requiredRole) {
 }
 const isUser = authMiddleware(null);
 const isAdmin = authMiddleware('admin');
+
+function verifyAdminJwt(requiredPerms = []) {
+  return async (req, res, next) => {
+    const h = req.headers.authorization;
+    if (!h || !h.startsWith('Bearer ')) return res.status(401).json({ message: 'غير مصرح' });
+    try {
+      const d = jwt.verify(h.slice(7), JWT_SECRET);
+      if (d.role !== 'admin' && d.role !== 'staff') {
+        return res.status(403).json({ message: 'صلاحيات غير كافية' });
+      }
+      if (d.role === 'staff') {
+        const s = await Staff.findById(d.id, 'isActive permissions username name').lean();
+        if (!s || !s.isActive) return res.status(403).json({ message: 'الحساب موقوف' });
+        d.permissions = s.permissions || [];
+      } else {
+        d.permissions = ['overview', 'users', 'sessions', 'broadcast', 'pricing', 'staff'];
+      }
+      if (requiredPerms.length > 0 && d.role !== 'admin') {
+        const ok = requiredPerms.every(p => d.permissions.includes(p));
+        if (!ok) return res.status(403).json({ message: 'صلاحيات غير كافية' });
+      }
+      req.user = d;
+      next();
+    } catch {
+      res.status(401).json({ message: 'توكن غير صالح' });
+    }
+  };
+}
+const requirePerm = (perm) => verifyAdminJwt([perm]);
 
 app.post('/api/auth/register', loginLimiter, async (req, res) => {
   try {
@@ -1471,35 +1517,142 @@ const QR_HTML = `<!DOCTYPE html>
 </html>`;
 app.get('/qr', (req, res) => res.type('html').send(QR_HTML));
 
-// ============ ADMIN ROUTES ============
-app.post('/api/admin/login', loginLimiter, (req, res) => {
-  const { username, password } = req.body || {};
-  if (username === ADMIN_USER && password === ADMIN_PASS) {
-    const token = jwt.sign({ role: 'admin', username }, JWT_SECRET, { expiresIn: '7d' });
-    return res.json({ success: true, token });
-  }
-  return res.status(401).json({ message: 'بيانات الدخول غير صحيحة' });
-});
-
-app.get('/api/admin/stats', isAdmin, async (req, res) => {
+app.get('/api/admin/stats', requirePerm('overview'), async (req, res) => {
   try {
     const now = new Date(); const soon = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
-    const [totalUsers, activeUsers, expired, soonCount] = await Promise.all([ User.countDocuments({ role: 'user' }), User.countDocuments({ role: 'user', subscriptionEndDate: { $gt: now } }), User.countDocuments({ role: 'user', $or: [{ subscriptionEndDate: null }, { subscriptionEndDate: { $lte: now } }] }), User.countDocuments({ role: 'user', subscriptionEndDate: { $gt: now, $lte: soon } }) ]);
+    const [totalUsers, activeUsers, expired, soonCount] = await Promise.all([
+      User.countDocuments({ role: 'user' }),
+      User.countDocuments({ role: 'user', subscriptionEndDate: { $gt: now } }),
+      User.countDocuments({ role: 'user', $or: [{ subscriptionEndDate: null }, { subscriptionEndDate: { $lte: now } }] }),
+      User.countDocuments({ role: 'user', subscriptionEndDate: { $gt: now, $lte: soon } })
+    ]);
     res.json({ totalUsers, activeUsers, expired, soon: soonCount });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.get('/api/admin/users', isAdmin, async (req, res) => { try { const users = await User.find({ role: 'user' }, '-password').sort({ createdAt: -1 }).lean(); res.json(users); } catch (err) { res.status(500).json({ error: err.message }); } });
+app.get('/api/admin/users', requirePerm('users'), async (req, res) => {
+  try {
+    const users = await User.find({ role: 'user' }, '-password').sort({ createdAt: -1 }).lean();
+    res.json(users);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 
-app.get('/api/admin/analytics/growth', isAdmin, async (req, res) => {
+app.get('/api/admin/analytics/growth', requirePerm('overview'), async (req, res) => {
   try {
     const days = 7; const dateLimit = new Date(); dateLimit.setDate(dateLimit.getDate() - days);
-    const growth = await User.aggregate([ { $match: { role: 'user', createdAt: { $gte: dateLimit } } }, { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: TZ } }, count: { $sum: 1 } } }, { $sort: { _id: 1 } } ]);
+    const growth = await User.aggregate([
+      { $match: { role: 'user', createdAt: { $gte: dateLimit } } },
+      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: TZ } }, count: { $sum: 1 } } },
+      { $sort: { _id: 1 } }
+    ]);
     res.json(growth);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/admin/renew', isAdmin, async (req, res) => {
+
+// ============ ADMIN ROUTES ============
+app.post('/api/admin/login', loginLimiter, async (req, res) => {
+  try {
+    const { username, password } = req.body || {};
+    if (!username || !password) return res.status(400).json({ message: 'بيانات ناقصة' });
+
+    // 1) مدير عام
+    if (username === ADMIN_USER && password === ADMIN_PASS) {
+      const token = jwt.sign({ id: 'admin', role: 'admin', username: ADMIN_USER }, JWT_SECRET, { expiresIn: '7d' });
+      return res.json({ success: true, token, user: { username: ADMIN_USER, name: 'المدير العام', role: 'admin' } });
+    }
+
+    // 2) موظف
+    const uname = String(username).trim().toLowerCase();
+    const staff = await Staff.findOne({ username: uname });
+    if (!staff || !(await bcrypt.compare(String(password), staff.password))) {
+      return res.status(401).json({ message: 'بيانات الدخول غير صحيحة' });
+    }
+    if (!staff.isActive) return res.status(403).json({ message: 'الحساب موقوف' });
+
+    Staff.updateOne({ _id: staff._id }, { lastLoginAt: new Date() }).catch(() => {});
+
+    const token = jwt.sign({ id: String(staff._id), role: 'staff', username: staff.username }, JWT_SECRET, { expiresIn: '7d' });
+    res.json({ success: true, token, user: { id: String(staff._id), username: staff.username, name: staff.name || staff.username, role: 'staff' } });
+  } catch (e) {
+    res.status(500).json({ message: 'خطأ', error: e.message });
+  }
+});
+// ═══════════════════════════════════════════════════════════════
+// 👥 STAFF CRUD — إدارة الموظفين (admin فقط حالياً)
+// ═══════════════════════════════════════════════════════════════
+
+app.get('/api/admin/staff', isAdmin, async (req, res) => {
+  try {
+    const list = await Staff.find({}, '-password').sort({ createdAt: -1 }).lean();
+    res.json({ staff: list });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/admin/staff', isAdmin, async (req, res) => {
+  try {
+    const { username, password, name, permissions } = req.body || {};
+    if (!username || !password || String(password).length < 6) {
+      return res.status(400).json({ message: 'اسم المستخدم وكلمة المرور (6+ أحرف) مطلوبة' });
+    }
+    const uname = String(username).trim().toLowerCase();
+    if (!/^[a-z0-9_]{3,32}$/.test(uname)) {
+      return res.status(400).json({ message: 'اسم المستخدم: أحرف إنجليزية/أرقام/_ فقط (3-32)' });
+    }
+    if (uname === ADMIN_USER.toLowerCase()) {
+      return res.status(400).json({ message: 'هذا الاسم محجوز للمدير العام' });
+    }
+    if (await Staff.findOne({ username: uname })) {
+      return res.status(400).json({ message: 'اسم المستخدم مستخدم بالفعل' });
+    }
+    const validPerms = (Array.isArray(permissions) ? permissions : []).filter(Boolean);
+    const hashed = await bcrypt.hash(String(password), 10);
+    const staff = await Staff.create({
+      username: uname,
+      password: hashed,
+      name: name || uname,
+      permissions: validPerms,
+    });
+    const out = staff.toObject(); delete out.password;
+    res.status(201).json({ success: true, staff: out });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/admin/staff/:id', isAdmin, async (req, res) => {
+  try {
+    const { name, permissions, isActive } = req.body || {};
+    const update = {};
+    if (typeof name === 'string') update.name = name;
+    if (typeof isActive === 'boolean') update.isActive = isActive;
+    if (Array.isArray(permissions)) update.permissions = permissions.filter(Boolean);
+    const staff = await Staff.findByIdAndUpdate(req.params.id, { $set: update }, { new: true, select: '-password' });
+    if (!staff) return res.status(404).json({ message: 'الموظف غير موجود' });
+    res.json({ success: true, staff });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.delete('/api/admin/staff/:id', isAdmin, async (req, res) => {
+  try {
+    const r = await Staff.deleteOne({ _id: req.params.id });
+    if (r.deletedCount === 0) return res.status(404).json({ message: 'الموظف غير موجود' });
+    res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/admin/staff/:id/reset-password', isAdmin, async (req, res) => {
+  try {
+    const { newPassword } = req.body || {};
+    if (!newPassword || String(newPassword).length < 6) {
+      return res.status(400).json({ message: 'كلمة المرور 6 أحرف على الأقل' });
+    }
+    const staff = await Staff.findById(req.params.id);
+    if (!staff) return res.status(404).json({ message: 'الموظف غير موجود' });
+    staff.password = await bcrypt.hash(String(newPassword), 10);
+    await staff.save();
+    res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/renew', requirePerm('users'), async (req, res) => {
   try {
     const { phone, days } = req.body; const n = parseInt(days, 10);
     if (!phone || !n || n < 1 || n > 3650) return res.status(400).json({ message: 'المدة يجب أن تكون بين 1 و 3650 يوم' });
@@ -1523,7 +1676,7 @@ app.post('/api/admin/renew', isAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/admin/reset-password', isAdmin, async (req, res) => {
+app.post('/api/admin/reset-password', requirePerm('users'),async (req, res) => {
   try {
     const { phone, newPassword } = req.body;
     if (!phone || !newPassword || newPassword.length < 6) return res.status(400).json({ message: 'كلمة المرور 6 أحرف على الأقل' });
@@ -1533,7 +1686,7 @@ app.post('/api/admin/reset-password', isAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/admin/plans/update', isAdmin, async (req, res) => {
+app.post('/api/admin/reset-password', requirePerm('users'), async (req, res) => {
   try {
     const { id, priceUSD } = req.body;
     if (!id || priceUSD === undefined) return res.status(400).json({ message: 'بيانات ناقصة' });
@@ -1548,7 +1701,7 @@ app.post('/api/admin/plans/update', isAdmin, async (req, res) => {
 // ═══════════════════════════════════════════════════════════════
 
 // 1. جلب أجهزة أي مستخدم (للأدمن)
-app.get('/api/admin/users/:id/devices', isAdmin, async (req, res) => {
+app.get('/api/admin/users/:id/devices', requirePerm('users'), async (req, res) => {
   try {
     const devices = await Device.find({ userId: String(req.params.id) })
       .sort({ lastSeen: -1 })
@@ -1558,7 +1711,7 @@ app.get('/api/admin/users/:id/devices', isAdmin, async (req, res) => {
 });
 
 // 2. الأدمن يوافق على جهاز
-app.post('/api/admin/users/:id/devices/:deviceId/approve', isAdmin, async (req, res) => {
+app.post('/api/admin/users/:id/devices/:deviceId/approve', requirePerm('users'), async (req, res) => {
   try {
     const device = await Device.findOne({ userId: String(req.params.id), deviceId: req.params.deviceId });
     if (!device) return res.status(404).json({ message: 'الجهاز غير موجود' });
@@ -1588,7 +1741,7 @@ app.post('/api/admin/users/:id/devices/:deviceId/approve', isAdmin, async (req, 
 }); // ✅ وهذا القوس لإغلاق المسار
 
 // 3. الأدمن يوقف جهاز
-app.post('/api/admin/users/:id/devices/:deviceId/revoke', isAdmin, async (req, res) => {
+app.post('/api/admin/users/:id/devices/:deviceId/revoke', requirePerm('users'), async (req, res) => {
   try {
     const device = await Device.findOne({ userId: String(req.params.id), deviceId: req.params.deviceId });
     if (!device) return res.status(404).json({ message: 'الجهاز غير موجود' });
@@ -1600,18 +1753,18 @@ app.post('/api/admin/users/:id/devices/:deviceId/revoke', isAdmin, async (req, r
 });
 
 // 4. الأدمن يحذف جهاز
-app.delete('/api/admin/users/:id/devices/:deviceId', isAdmin, async (req, res) => {
+app.delete('/api/admin/users/:id/devices/:deviceId', requirePerm('users'), async (req, res) => {
   try {
     await Device.deleteOne({ userId: String(req.params.id), deviceId: req.params.deviceId });
     res.json({ success: true, message: 'تم حذف الجهاز' });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.get('/api/admin/users/:id', isAdmin, async (req, res) => {
+app.get('/api/admin/users/:id', requirePerm('users'), async (req, res) => {
   try { const user = await User.findById(req.params.id, '-password').lean(); if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' }); const s = getUserSession(req.params.id); res.json({ user, session: { status: s.status, linkedPhone: s.linkedPhone, hasQR: !!s.qr, error: s.error, lastCloseCode: s.lastCloseCode, startTime: s.startTime } }); } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/admin/users/:id/suspend', isAdmin, async (req, res) => {
+app.post('/api/admin/users/:id/suspend', requirePerm('users'), async (req, res) => {
   try {
     const { suspended, reason } = req.body; const user = await User.findById(req.params.id);
     if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
@@ -1653,7 +1806,7 @@ app.post('/api/admin/users/:id/suspend', isAdmin, async (req, res) => {
     res.json({ success: true, user: { id: user._id, name: user.name, phone: user.phone, isSuspended: user.isSuspended } });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
-app.post('/api/admin/users/:id/reset-subscription', isAdmin, async (req, res) => {
+app.post('/api/admin/users/:id/reset-subscription', requirePerm('users'), async (req, res) => {
   try {
     const user = await User.findById(req.params.id);
     if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
@@ -1667,7 +1820,7 @@ app.post('/api/admin/users/:id/reset-subscription', isAdmin, async (req, res) =>
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/admin/users/:id/set-days', isAdmin, async (req, res) => {
+app.post('/api/admin/users/:id/set-days', requirePerm('users'), async (req, res) => {
   try {
     const n = parseInt(req.body.days, 10);
     if (isNaN(n) || n < 0 || n > 3650) return res.status(400).json({ message: 'المدة يجب أن تكون بين 0 و 3650 يوم' });
@@ -1684,11 +1837,11 @@ app.post('/api/admin/users/:id/set-days', isAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.get('/api/admin/users/:id/exclusions', isAdmin, async (req, res) => {
+app.get('/api/admin/users/:id/exclusions', requirePerm('users'), async (req, res) => {
   try { const s = await getOrCreateSettings(req.params.id); res.json({ excludedNumbers: s.excludedNumbers || [], excludedGroups: s.excludedGroups || [] }); } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/admin/users/:id/exclusions', isAdmin, async (req, res) => {
+app.post('/api/admin/users/:id/exclusions', requirePerm('users'), async (req, res) => {
   try {
     const { type, action, value } = req.body;
     if (!['number', 'group'].includes(type)) return res.status(400).json({ message: 'نوع غير صالح' });
@@ -1712,7 +1865,7 @@ app.post('/api/admin/users/:id/exclusions', isAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.get('/api/admin/users/:id/groups', isAdmin, async (req, res) => {
+app.get('/api/admin/users/:id/groups', requirePerm('users'), async (req, res) => {
   try {
     const s = userSessions.get(String(req.params.id));
     if (!s || s.status !== 'connected' || !s.sock) return res.status(400).json({ message: 'جلسة المستخدم غير متصلة — لا يمكن جلب المجموعات' });
@@ -1721,7 +1874,7 @@ app.get('/api/admin/users/:id/groups', isAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.get('/api/admin/sessions', isAdmin, async (req, res) => {
+app.get('/api/admin/sessions', requirePerm('sessions'), async (req, res) => {
   try {
     const sessions = []; const processed = new Set();
     const allUsers = await User.find({ role: 'user' }, 'name phone isSuspended lastSessionAt linkedPhone').lean();
@@ -1736,12 +1889,12 @@ app.get('/api/admin/sessions', isAdmin, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/admin/sessions/:userId/disconnect', isAdmin, async (req, res) => {
+app.post('/api/admin/sessions/:userId/disconnect', requirePerm('sessions'), async (req, res) => {
   try { const s = getUserSession(req.params.userId); await stopSession(req.params.userId, null); s.linkedPhone = null; res.json({ success: true }); } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // مسح كل الجلسات (خطر): يحتاج توكن أدمن
-app.post('/api/clear-sessions', isAdmin, async (req, res) => {
+app.post('/api/clear-sessions', requirePerm('sessions'), async (req, res) => {
   try {
     for (const s of userSessions.values()) { await stopSession(s.userId, null); }
     await BaileysAuth.deleteMany({});
@@ -1781,11 +1934,11 @@ function buildTargetQuery(target) {
   return query;
 }
 
-app.get('/api/admin/broadcast/preview', isAdmin, async (req, res) => {
+app.get('/api/admin/broadcast/preview', requirePerm('broadcast'), async (req, res) => {
   try { const target = req.query.target || 'all'; const count = await User.countDocuments(buildTargetQuery(target)); res.json({ count, target }); } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/admin/broadcast', isAdmin, async (req, res) => {
+app.post('/api/admin/broadcast', requirePerm('broadcast'), async (req, res) => {
   try {
     const { title, body, target } = req.body;
     if (!title || !body) return res.status(400).json({ message: 'العنوان والنص مطلوبان' });
