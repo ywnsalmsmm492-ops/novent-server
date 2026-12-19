@@ -541,15 +541,11 @@ function authMiddleware(requiredRole) {
               os: req.headers['x-device-os']
             }, req);
             
-            if (!result.migrated) {
+           if (!result.migrated) {
               return res.status(403).json({ error: 'device_pending', message: 'جهازك في انتظار الموافقة' });
             }
-            if (!result.migrated) {
-  return res.status(403).json({ error: 'device_pending', message: 'جهازك في انتظار الموافقة' });
-}
 
-device = await Device.findOne({ userId: String(d.id), deviceId });
-} else if (device.status === 'pending') {
+            device = await Device.findOne({ userId: String(d.id), deviceId });
           } else if (device.status === 'pending') {
             return res.status(403).json({ error: 'device_pending', message: 'جهازك في انتظار الموافقة' });
           } else if (device.status === 'revoked') {
@@ -877,8 +873,7 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
       }
     });
 
-    const MEDIA_ICONS = { image: '📷 صورة', video: '🎥 فيديو', audio: '🎙️ رسالة صوتية', sticker: '🎭 ملصق' };
-
+    const MEDIA_ICONS = { image: '📷 صورة', video: '🎥 فيديو', audio: '🎙️ رسالة صوتية', sticker: '🎭 ملصق', document: '📄 ملف' };
     const handleEdit = async (args) => {
       let { remoteJid, id, newText, senderJid, senderPhone, senderName, source } = args;
       if (!remoteJid || !id) return;
@@ -1039,11 +1034,18 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
           }
 
           let mediaType = null; let ext = null;
-          if (inner.imageMessage) { mediaType = 'image'; ext = 'jpg'; }
-          else if (inner.videoMessage) { mediaType = 'video'; ext = 'mp4'; }
-          else if (inner.audioMessage) { mediaType = 'audio'; ext = 'ogg'; }
-          else if (inner.stickerMessage) { mediaType = 'sticker'; ext = 'webp'; }
-
+let docFileName = null; let docMime = null;
+if (inner.imageMessage) { mediaType = 'image'; ext = 'jpg'; }
+else if (inner.videoMessage) { mediaType = 'video'; ext = 'mp4'; }
+else if (inner.audioMessage) { mediaType = 'audio'; ext = 'ogg'; }
+else if (inner.stickerMessage) { mediaType = 'sticker'; ext = 'webp'; }
+else if (inner.documentMessage) {
+  mediaType = 'document';
+  docFileName = inner.documentMessage.fileName || `document_${msg.key.id}`;
+  docMime = inner.documentMessage.mimetype || 'application/octet-stream';
+  const parts = docFileName.split('.');
+  ext = parts.length > 1 ? parts.pop().toLowerCase() : 'bin';
+}
           let mediaPath = null;
           const isLottieSticker = !!(msg.message?.lottieStickerMessage || inner?.stickerMessage?.isLottie);
           if (mediaType && !isLottieSticker) {
@@ -1091,8 +1093,10 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
             if (mediaPath) { try { fs.unlinkSync(mediaPath); } catch {} mediaPath = null; }
           }
 
-          session.putMsg(msg.key.remoteJid, msg.key.id, {
+                   session.putMsg(msg.key.remoteJid, msg.key.id, {
             rawMessage: msg.message, text, senderName: info.name, senderPhone: info.phone, senderJid: info.jid, mediaType, mediaPath, timestamp: Date.now(),
+            fileName: docFileName,
+            mimetype: docMime,
             msgSecret: msg.message?.messageContextInfo?.messageSecret || inner?.messageContextInfo?.messageSecret || null,
             origKey: { remoteJid: msg.key.remoteJid, remoteJidAlt: msg.key.remoteJidAlt, participant: msg.key.participant, participantAlt: msg.key.participantAlt },
             kinds: Object.keys(inner || {}).filter((k) => k !== 'messageContextInfo'),
@@ -1162,6 +1166,15 @@ async function connectUserWhatsApp(userId, isReconnect = false) {
                   else if (stored.mediaType === 'video') await sock.sendMessage(remoteJid, { video: media, caption: replyText, mentions });
                   else if (stored.mediaType === 'audio') { await sock.sendMessage(remoteJid, { text: replyText, mentions }); await sock.sendMessage(remoteJid, { audio: media, mimetype: 'audio/ogg; codecs=opus', ptt: true }); }
                   else if (stored.mediaType === 'sticker') { await sock.sendMessage(remoteJid, { text: replyText, mentions }); await sock.sendMessage(remoteJid, { sticker: media }); }
+                  else if (stored.mediaType === 'document') {
+                    await sock.sendMessage(remoteJid, {
+                      document: media,
+                      mimetype: stored.mimetype || 'application/octet-stream',
+                      fileName: stored.fileName || 'document',
+                      caption: replyText,
+                      mentions
+                    });
+                  }
                   else await sock.sendMessage(remoteJid, { text: replyText, mentions });
                 } else { await sock.sendMessage(remoteJid, { text: replyText, mentions }); }
               } catch (e) {}
@@ -1676,25 +1689,35 @@ app.post('/api/admin/renew', requirePerm('users'), async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/admin/reset-password', requirePerm('users'),async (req, res) => {
-  try {
-    const { phone, newPassword } = req.body;
-    if (!phone || !newPassword || newPassword.length < 6) return res.status(400).json({ message: 'كلمة المرور 6 أحرف على الأقل' });
-    const user = await User.findOne({ phone }); if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
-    user.password = await bcrypt.hash(newPassword, 10); await user.save();
-    res.json({ success: true, message: 'تم تحديث كلمة المرور' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
+// ✅ مسار موحد يشتغل لتغيير كلمة المرور أو تعديل سعر الخطة
 app.post('/api/admin/reset-password', requirePerm('users'), async (req, res) => {
   try {
-    const { id, priceUSD } = req.body;
-    if (!id || priceUSD === undefined) return res.status(400).json({ message: 'بيانات ناقصة' });
-    await Plan.findOneAndUpdate({ id }, { priceUSD: Number(priceUSD) });
-    res.json({ success: true, message: 'تم تحديث السعر بنجاح' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+    const { phone, newPassword, id, priceUSD } = req.body;
 
+    // 1) إذا كان الطلب لتعديل سعر خطة
+    if (id && priceUSD !== undefined) {
+      await Plan.findOneAndUpdate({ id }, { $set: { priceUSD: Number(priceUSD) } });
+      console.log(`[PLAN] ✅ Updated ${id} priceUSD=${priceUSD}`);
+      return res.json({ success: true, message: 'تم تحديث السعر بنجاح' });
+    }
+
+    // 2) إذا كان الطلب لتغيير كلمة مرور مستخدم
+    if (phone && newPassword) {
+      if (newPassword.length < 6) {
+        return res.status(400).json({ message: 'كلمة المرور 6 أحرف على الأقل' });
+      }
+      const user = await User.findOne({ phone });
+      if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
+      user.password = await bcrypt.hash(newPassword, 10);
+      await user.save();
+      return res.json({ success: true, message: 'تم تحديث كلمة المرور' });
+    }
+
+    return res.status(400).json({ message: 'بيانات ناقصة' });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
 // ============ USER MANAGEMENT ============
 // ═══════════════════════════════════════════════════════════════
 // 🔐 ADMIN DEVICES ROUTES — إدارة أجهزة المستخدمين من لوحة التحكم
