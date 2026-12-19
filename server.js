@@ -393,6 +393,11 @@ function getInnerMessage(m) {
   if (m.documentWithCaptionMessage) return getInnerMessage(m.documentWithCaptionMessage.message);
   if (m.lottieStickerMessage?.message) return getInnerMessage(m.lottieStickerMessage.message);
   if (m.associatedChildMessage?.message) return getInnerMessage(m.associatedChildMessage.message);
+  if (m.ptvMessage) {
+    const innerPtv = m.ptvMessage.message || m.ptvMessage;
+    if (innerPtv.videoMessage) return getInnerMessage(innerPtv);
+    return { videoMessage: innerPtv };
+  }
   return m;
 }
 
