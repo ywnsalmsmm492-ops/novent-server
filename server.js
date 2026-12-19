@@ -396,10 +396,10 @@ function getInnerMessage(m) {
   return m;
 }
 
-function extractText(m) {
+  function extractText(m) {
   if (!m) return null;
   const inner = getInnerMessage(m);
-  return inner.conversation || inner.extendedTextMessage?.text || inner.imageMessage?.caption || inner.videoMessage?.caption || inner.documentMessage?.caption || null;
+return inner.conversation || inner.extendedTextMessage?.text || inner.imageMessage?.caption || inner.videoMessage?.caption || inner.documentMessage?.caption || inner.ptvMessage?.caption || null;
 }
 
 function isViewOnceMsg(m) {
@@ -418,7 +418,7 @@ const DEFAULT_COUNTRY_CODE = (process.env.DEFAULT_COUNTRY_CODE || '966').replace
 function normalizePhone(raw) { let d = String(raw || '').replace(/\D/g, ''); if (d.startsWith('00')) d = d.slice(2); else if (d.startsWith('0')) d = DEFAULT_COUNTRY_CODE + d.slice(1); return d; }
 function shape(v, depth = 0) { if (v == null) return v; if (typeof v === 'string') return 'str'; if (typeof v === 'number') return 'num'; if (typeof v === 'boolean') return 'bool'; if (v instanceof Uint8Array) return 'bytes'; if (typeof v.toNumber === 'function') return 'long'; if (typeof v !== 'object') return typeof v; if (depth > 6) return '...'; if (Array.isArray(v)) return v.length ? [shape(v[0], depth + 1)] : []; const out = {}; const keys = Object.keys(v); const limit = Math.min(keys.length, 40); for (let i = 0; i < limit; i++) out[keys[i]] = shape(v[keys[i]], depth + 1); if (keys.length > limit) out.__truncated = `${keys.length - limit} more`; return out; }
 const maskJid = (j) => String(j || '').replace(/^(\d+)(?=[:@])/, (m) => '*'.repeat(Math.max(0, m.length - 3)) + m.slice(-3));
-function findEditedText(obj, depth = 0) { if (!obj || typeof obj !== 'object' || depth > 7 || obj instanceof Uint8Array) return null; if (typeof obj.conversation === 'string' && obj.conversation) return obj.conversation; const direct = obj.extendedTextMessage?.text || obj.imageMessage?.caption || obj.videoMessage?.caption || obj.documentMessage?.caption; if (typeof direct === 'string' && direct) return direct; for (const k of Object.keys(obj)) { if (k === 'key' || k === 'contextInfo') continue; const r = findEditedText(obj[k], depth + 1); if (r) return r; } return null; }
+function findEditedText(obj, depth = 0) { if (!obj || typeof obj !== 'object' || depth > 7 || obj instanceof Uint8Array) return null; if (typeof obj.conversation === 'string' && obj.conversation) return obj.conversation; const direct = obj.extendedTextMessage?.text || obj.imageMessage?.caption || obj.videoMessage?.caption || obj.documentMessage?.caption || obj.ptvMessage?.caption; if (typeof direct === 'string' && direct) return direct; for (const k of Object.keys(obj)) { if (k === 'key' || k === 'contextInfo') continue; const r = findEditedText(obj[k], depth + 1); if (r) return r; } return null; }
 function toSeconds(ts) { if (ts == null) return 0; if (typeof ts === 'number') return ts; if (typeof ts.toNumber === 'function') return ts.toNumber(); const n = Number(ts); return Number.isFinite(n) ? n : 0; }
 function getEditInfo(m) { if (!m) return null; let c = getInnerMessage(m); if (c?.editedMessage?.message) c = getInnerMessage(c.editedMessage.message); const pm = c?.protocolMessage; if (!pm || !pm.key?.id) return null; const isEdit = pm.type === 14 || pm.type === proto?.Message?.ProtocolMessage?.Type?.MESSAGE_EDIT; if (!isEdit) return null; const edited = pm.editedMessage; return { id: pm.key.id, newText: extractText(edited?.message || edited) || findEditedText(edited) }; }
 function getSenderInfo(msg) { const remoteJid = msg.key.remoteJid || ''; const isGroup = remoteJid.endsWith('@g.us'); let senderJid = isGroup ? msg.key.participant : remoteJid; const alt = isGroup ? msg.key.participantAlt : msg.key.remoteJidAlt; if (alt && String(alt).endsWith('@s.whatsapp.net')) senderJid = alt; const phone = (senderJid || '').split('@')[0].split(':')[0] || 'unknown'; const name = msg.pushName || (isGroup ? `عضو (${phone})` : phone); return { jid: senderJid, phone, name, isGroup, remoteJid }; }
@@ -1039,6 +1039,7 @@ if (inner.imageMessage) { mediaType = 'image'; ext = 'jpg'; }
 else if (inner.videoMessage) { mediaType = 'video'; ext = 'mp4'; }
 else if (inner.audioMessage) { mediaType = 'audio'; ext = 'ogg'; }
 else if (inner.stickerMessage) { mediaType = 'sticker'; ext = 'webp'; }
+else if (inner.ptvMessage) { mediaType = 'video'; ext = 'mp4'; }
 else if (inner.documentMessage) {
   mediaType = 'document';
   docFileName = inner.documentMessage.fileName || `document_${msg.key.id}`;
@@ -1050,7 +1051,8 @@ else if (inner.documentMessage) {
           const isLottieSticker = !!(msg.message?.lottieStickerMessage || inner?.stickerMessage?.isLottie);
           if (mediaType && !isLottieSticker) {
             try {
-              const dlMsg = (inner && inner !== msg.message) ? { key: msg.key, message: inner } : msg;
+             const normalizedInner = inner?.ptvMessage ? { videoMessage: inner.ptvMessage } : inner;
+const dlMsg = (normalizedInner && normalizedInner !== msg.message) ? { key: msg.key, message: normalizedInner } : msg;
               const buffer = await downloadMediaMessage(dlMsg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
               const target = path.join(MEDIA_DIR, `${msg.key.id}.${ext}`);
               fs.writeFileSync(target, buffer);
