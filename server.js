@@ -1689,35 +1689,93 @@ app.post('/api/admin/renew', requirePerm('users'), async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// ✅ مسار موحد يشتغل لتغيير كلمة المرور أو تعديل سعر الخطة
-app.post('/api/admin/reset-password', requirePerm('users'), async (req, res) => {
+// ✅ صلاحية تقبل users أو pricing أو الأدمن
+const requirePricingOrUsers = async (req, res, next) => {
+  const h = req.headers.authorization;
+  if (!h || !h.startsWith('Bearer ')) return res.status(401).json({ message: 'غير مصرح' });
   try {
-    const { phone, newPassword, id, priceUSD } = req.body;
+    const d = jwt.verify(h.slice(7), JWT_SECRET);
+    if (d.role !== 'admin' && d.role !== 'staff') {
+      return res.status(403).json({ message: 'صلاحيات غير كافية' });
+    }
+    if (d.role === 'staff') {
+      const s = await Staff.findById(d.id, 'isActive permissions username name').lean();
+      if (!s || !s.isActive) return res.status(403).json({ message: 'الحساب موقوف' });
+      d.permissions = s.permissions || [];
+      if (!d.permissions.includes('pricing') && !d.permissions.includes('users')) {
+        return res.status(403).json({ message: 'صلاحيات غير كافية' });
+      }
+    }
+    req.user = d;
+    next();
+  } catch {
+    res.status(401).json({ message: 'توكن غير صالح' });
+  }
+};
 
-    // 1) إذا كان الطلب لتعديل سعر خطة
-    if (id && priceUSD !== undefined) {
-      await Plan.findOneAndUpdate({ id }, { $set: { priceUSD: Number(priceUSD) } });
-      console.log(`[PLAN] ✅ Updated ${id} priceUSD=${priceUSD}`);
-      return res.json({ success: true, message: 'تم تحديث السعر بنجاح' });
+// ✅ معالج شامل يقبل تعديل السعر أو كلمة المرور بأي أسماء حقول
+const handlePriceOrPassword = async (req, res) => {
+  try {
+    const body = req.body || {};
+    const rawPrice = body.priceUSD ?? body.price ?? body.newPrice ?? body.amount ?? body.usd ?? body.value;
+    const planId = body.id ?? body.planId ?? body.plan_id ?? body.plan ?? body._id ?? req.params.id ?? req.params.planId;
+
+    // 1) تعديل سعر خطة
+    if (rawPrice !== undefined) {
+      const price = Number(rawPrice);
+      if (!planId || rawPrice === '' || isNaN(price) || price < 0) {
+        console.log('[PLAN] ❌ Invalid price data:', body);
+        return res.status(400).json({ message: 'بيانات الخطة أو السعر غير صالحة' });
+      }
+
+      const query = mongoose.Types.ObjectId.isValid(String(planId))
+        ? { $or: [{ id: String(planId) }, { _id: planId }] }
+        : { id: String(planId) };
+
+      const updated = await Plan.findOneAndUpdate(
+        query,
+        { $set: { priceUSD: price } },
+        { new: true }
+      );
+      if (!updated) {
+        console.log('[PLAN] ❌ Plan not found for id:', planId);
+        return res.status(404).json({ message: 'الخطة غير موجودة' });
+      }
+      console.log(`[PLAN] ✅ Updated ${updated.id} -> $${updated.priceUSD}`);
+      return res.json({ success: true, message: 'تم تحديث السعر بنجاح', plan: updated, priceUSD: updated.priceUSD });
     }
 
-    // 2) إذا كان الطلب لتغيير كلمة مرور مستخدم
+    // 2) تغيير كلمة مرور مستخدم
+    const { phone, newPassword } = body;
     if (phone && newPassword) {
-      if (newPassword.length < 6) {
+      if (String(newPassword).length < 6) {
         return res.status(400).json({ message: 'كلمة المرور 6 أحرف على الأقل' });
       }
       const user = await User.findOne({ phone });
       if (!user) return res.status(404).json({ message: 'المستخدم غير موجود' });
-      user.password = await bcrypt.hash(newPassword, 10);
+      user.password = await bcrypt.hash(String(newPassword), 10);
       await user.save();
       return res.json({ success: true, message: 'تم تحديث كلمة المرور' });
     }
 
+    console.log('[ADMIN] ❌ Unrecognized body:', body);
     return res.status(400).json({ message: 'بيانات ناقصة' });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    console.error('[ADMIN] handlePriceOrPassword error:', e.message);
+    return res.status(500).json({ error: e.message });
   }
-});
+};
+
+// ✅ دعم كل الروابط المحتملة (POST و PUT)
+app.post('/api/admin/reset-password', requirePricingOrUsers, handlePriceOrPassword);
+app.post('/api/admin/plans/price', requirePricingOrUsers, handlePriceOrPassword);
+app.post('/api/admin/plans/update', requirePricingOrUsers, handlePriceOrPassword);
+app.post('/api/admin/pricing', requirePricingOrUsers, handlePriceOrPassword);
+app.post('/api/admin/update-price', requirePricingOrUsers, handlePriceOrPassword);
+app.put('/api/admin/plans/:id', requirePricingOrUsers, handlePriceOrPassword);
+app.post('/api/admin/plans/:id', requirePricingOrUsers, handlePriceOrPassword);
+app.put('/api/admin/plans', requirePricingOrUsers, handlePriceOrPassword);
+app.post('/api/admin/plans', requirePricingOrUsers, handlePriceOrPassword);
 // ============ USER MANAGEMENT ============
 // ═══════════════════════════════════════════════════════════════
 // 🔐 ADMIN DEVICES ROUTES — إدارة أجهزة المستخدمين من لوحة التحكم
